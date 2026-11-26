@@ -1,0 +1,205 @@
+"""The supervisor as a service: http://127.0.0.1:8800/ (live page), /sup/... (API), /overlay.js (3D overlay for the
+simulator's viewer). The simulator must already be running (./run.sh).
+
+    python -m supervisor.server [--sim http://127.0.0.1:8700] [--port 8800] [--recipe s2_handover]
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import threading
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qsl, urlparse
+
+from . import analysis, demos
+from .core import Supervisor
+from .recipes import REGISTRY
+
+WEB = Path(__file__).resolve().parent / "web"
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css"}
+
+ENDPOINTS = [
+    ("GET", "/sup/state", "everything: mode, marking, transitions, FSMs, runs, proposals, events, trace, audit, metrics"),
+    ("GET", "/sup/analysis?recipe=", "offline reachability check of a recipe (invariants, traps)"),
+    ("GET", "/sup/recipes", "recipe names"),
+    ("POST", "/sup/propose", "{arm|arms, skill, station?, part?, params?, wait_s?, source?} -> accepted run or rejection"),
+    ("POST", "/sup/recover", "{arm|arms} reset fault, safe retreat, release zones, reconcile"),
+    ("POST", "/sup/suspend", "{reason?}"),
+    ("POST", "/sup/resume", "reconcile every stale token from sensors, then AUTO"),
+    ("POST", "/sup/operator/confirm", "{part, place} an operator vouches for where a part is"),
+    ("POST", "/sup/load", "{recipe} switch workflow over the cell AS IT IS (world carried over, re-verified)"),
+    ("POST", "/sup/reset", "{recipe?, seed?, ideal?} reset the cell (through the supervisor) and load a recipe"),
+    ("POST", "/sup/inject", "{kind: event_gap|vio_stuck|vio_clear|vio_dropout|bypass_move, ...} fault injection"),
+    ("POST", "/sup/demo", "{name} run a demonstration scenario (the scripted stand-in for the Physical AI)"),
+    ("GET", "/sup/demo", "the running scenario and its log"),
+]
+
+DEMO = {"running": None, "log": collections.deque(maxlen=200), "last": None}
+
+
+def run_demo(port, name):
+    def log(line):
+        DEMO["log"].append(line)
+    DEMO["running"], DEMO["last"] = name, None
+    DEMO["log"].clear()
+    log(f"=== {name}: {(demos.SCENARIOS[name].__doc__ or '').strip().splitlines()[0] if demos.SCENARIOS[name].__doc__ else ''}")
+    try:
+        demos.SCENARIOS[name](demos.Driver(f"http://127.0.0.1:{port}", log=log))
+        DEMO["last"] = "done"
+    except Exception as e:
+        log(f"!! crashed: {e!r}")
+        DEMO["last"] = "crashed"
+    finally:
+        log(f"=== {name} finished")
+        DEMO["running"] = None
+
+
+def make_handler(sup: Supervisor, sim_url: str):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, status, data: bytes, ctype):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json(self, status, obj):
+            self._send(status, json.dumps(obj, default=str).encode(), "application/json")
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = dict(parse_qsl(u.query))
+            if u.path == "/sup":
+                return self._json(200, {"endpoints": [{"method": m, "path": p, "what": w} for m, p, w in ENDPOINTS]})
+            if u.path == "/sup/state":
+                return self._json(200, sup.view())
+            if u.path == "/sup/demo":
+                return self._json(200, {"running": DEMO["running"], "last": DEMO["last"], "log": list(DEMO["log"]),
+                                        "scenarios": {k: (v.__doc__ or "").strip() for k, v in demos.SCENARIOS.items()}})
+            if u.path == "/sup/recipes":
+                return self._json(200, {"recipes": list(REGISTRY), "loaded": sup.recipe.name})
+            if u.path == "/sup/analysis":
+                name = q.get("recipe", sup.recipe.name)
+                if name not in REGISTRY:
+                    return self._json(404, {"ok": False, "error": "no_such_recipe"})
+                return self._json(200, analysis.check(REGISTRY[name]()))
+            name = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
+            f = (WEB / name).resolve()
+            if WEB.resolve() in f.parents and f.is_file():
+                return self._send(200, f.read_bytes(), TYPES.get(f.suffix, "application/octet-stream"))
+            self._json(404, {"ok": False, "error": "not_found", "path": u.path})
+
+        def do_POST(self):
+            u = urlparse(self.path)
+            n = int(self.headers.get("Content-Length") or 0)
+            try:
+                b = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if not isinstance(b, dict):
+                    raise ValueError("body must be a JSON object")
+            except ValueError as e:
+                return self._json(400, {"ok": False, "error": "bad_json", "message": str(e)})
+            p = u.path
+            try:
+                if p == "/sup/propose":
+                    r = sup.propose(b)
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/recover":
+                    r = sup.recover(b.get("arms") or [b.get("arm")])
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/suspend":
+                    return self._json(200, sup.suspend("OPERATOR", b.get("reason")))
+                if p == "/sup/resume":
+                    r = sup.resume()
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/operator/confirm":
+                    r = sup.operator_confirm(b["part"], b["place"])
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/load":
+                    r = sup.switch_recipe(b["recipe"])
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/reset":
+                    r = sup.reset_cell(b.get("recipe"), b.get("seed"), b.get("ideal"))
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/demo":
+                    name = b.get("name")
+                    if name not in demos.SCENARIOS:
+                        return self._json(404, {"ok": False, "error": "no_such_scenario", "have": list(demos.SCENARIOS)})
+                    if DEMO["running"]:
+                        return self._json(409, {"ok": False, "error": "demo_running", "running": DEMO["running"]})
+                    threading.Thread(target=run_demo, args=(self.server.server_address[1], name), daemon=True).start()
+                    return self._json(200, {"ok": True, "started": name})
+                if p == "/sup/inject":
+                    return self._json(200, inject(sup, sim_url, b))
+            except KeyError as e:
+                return self._json(400, {"ok": False, "error": "bad_request", "message": f"missing {e}"})
+            self._json(404, {"ok": False, "error": "not_found", "path": p})
+    return H
+
+
+def inject(sup: Supervisor, sim_url: str, b: dict):
+    """Fault injection (milestone 5). Each one is something that really happens in a cell."""
+    k = b.get("kind")
+    if k == "event_gap":                     # a lost batch of controller events (network drop, ring overrun)
+        sup.adapter.inject_event_gap(int(b.get("k", 3)))
+        return {"ok": True, "injected": k}
+    if k == "vio_stuck":                     # a proximity sensor stuck on/off
+        sup.vio.forced[b["station"]] = bool(b.get("value", False))
+        return {"ok": True, "injected": k, "forced": sup.vio.forced}
+    if k == "vio_clear":
+        sup.vio.forced.clear()
+        sup.vio.dropout = 0.0
+        return {"ok": True, "cleared": True}
+    if k == "vio_dropout":                   # a flickering sensor
+        sup.vio.dropout = float(b.get("p", 0.5))
+        return {"ok": True, "injected": k, "dropout": sup.vio.dropout}
+    if k == "bypass_move":                   # someone drives an arm without asking the supervisor
+        arm = b.get("arm", "b")
+        body = json.dumps({"joints_deg": b.get("joints_deg", [25, 10, -10, 0, -80, 0]), "speed": 0.3}).encode()
+        req = urllib.request.Request(f"{sim_url}/api/arm/{arm}/move_joint", data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return {"ok": True, "injected": k, "sim": json.loads(r.read())}
+        except Exception as e:
+            return {"ok": True, "injected": k, "sim_error": str(e)}
+    return {"ok": False, "error": "unknown_kind", "kinds": ["event_gap", "vio_stuck", "vio_clear", "vio_dropout",
+                                                            "bypass_move"]}
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Supervisor (shield + Petri net + FSMs) for two-arm-sim")
+    ap.add_argument("--sim", default="http://127.0.0.1:8700")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8800)
+    ap.add_argument("--recipe", default="s2_handover", choices=list(REGISTRY))
+    a = ap.parse_args()
+    sup = Supervisor(a.sim, a.recipe)
+    httpd = ThreadingHTTPServer((a.host, a.port), make_handler(sup, a.sim.rstrip("/")))
+    httpd.daemon_threads = True
+    print(f"supervisor   live page http://127.0.0.1:{a.port}/   API /sup   sim {a.sim}   recipe {a.recipe}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

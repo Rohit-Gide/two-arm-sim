@@ -1,0 +1,187 @@
+# Supervisor contract (v0.1)
+
+The executable spec for the safety and execution layer that sits between a Physical AI (or a demo script standing in
+for one) and the two-arm cell. The architecture document explains *why*; this file says *exactly what*: states,
+commands, events, token schemas, guards, and which sensor feeds each guard. Code in `supervisor/` follows this file;
+when they disagree, this file is fixed first.
+
+```
+ Physical AI / demo script ──POST /sup/propose──►  SHIELD (accept | reject + reason)
+                                                     │ accept = fire the skill's start transition atomically
+                                                     ▼
+                         PETRI NET (typed tokens: arms, zones, stations, parts)  ◄── events, sensors
+                                                     │ CMD_EXECUTE_SKILL
+                                                     ▼
+                         ARM FSM ×2 (+ skill executor)  ── standard /api only ──►  two-arm-sim :8700
+                                                     ▲
+                    GROUND-TRUTH AUDITOR (reads sim truth, never feeds a guard; scores the ledger)
+```
+
+## 1. Boundaries (what may read what)
+
+| Component | May read | Must not read |
+|---|---|---|
+| Guards, FSM, Petri net | the **sensor view** (§6), virtual I/O (§7), its own command log | `parts.*`, `gripper.holding`, `touching`, `arm_distance`, `grasp`/`release`/`landed` events |
+| Virtual I/O | sim ground truth (`parts.*.resting_on`) through a delay and dropout model | |
+| Auditor | everything | (it never writes to the net) |
+
+Anything that reaches the arms goes through the supervisor. A command the supervisor did not issue is a **bypass**
+(§8).
+
+## 2. Arm FSM
+
+One per arm, same for every skill. Skills are `skill_id` payloads, never new states.
+
+| State | Meaning | Document's 7 states |
+|---|---|---|
+| `IDLE` | ready, no skill | IDLE |
+| `WAIT_PERMIT` | skill accepted in principle, waiting for its transition to become enabled (watchdog `wait_s`) | HOLDING/PAUSED |
+| `EXECUTE_APPROACH` | moving to the work, part custody unchanged | EXECUTE_APPROACH |
+| `EXECUTE_ACTION` | gripper / coupled motion / process | EXECUTE_ACTION |
+| `VERIFY` | multi-sensor check of the expected physical result | VERIFY |
+| `EXECUTE_RETREAT` | leaving the work, releasing zones on exit | EXECUTE_RETREAT |
+| `PAUSED` | supervisor suspended (bypass, event gap, operator) | HOLDING/PAUSED |
+| `FAULT` | skill failed or arm faulted; holds its zone locks | FAULT/RECOVERY |
+| `RECOVERY` | reset fault, safe retreat, re-verify tokens | FAULT/RECOVERY |
+
+Allowed transitions (anything else is a supervisor bug and is logged as `ILLEGAL_FSM_TRANSITION`):
+
+```
+IDLE            → WAIT_PERMIT | EXECUTE_APPROACH | PAUSED | FAULT
+WAIT_PERMIT     → EXECUTE_APPROACH | IDLE | PAUSED | FAULT
+EXECUTE_APPROACH→ EXECUTE_ACTION | EXECUTE_RETREAT | PAUSED | FAULT
+EXECUTE_ACTION  → VERIFY | EXECUTE_RETREAT | PAUSED | FAULT
+VERIFY          → EXECUTE_RETREAT | IDLE | PAUSED | FAULT
+EXECUTE_RETREAT → IDLE | PAUSED | FAULT
+PAUSED          → RECOVERY | FAULT
+FAULT           → RECOVERY
+RECOVERY        → IDLE | FAULT
+```
+
+A coupled skill (two arms, one part) drives both FSMs through the same phases together.
+
+## 3. Commands (top-down)
+
+`CMD_EXECUTE_SKILL` arrives as a **proposal**:
+
+```json
+POST /sup/propose
+{"arm": "a" | "arms": ["a","b"], "skill": "PICK|PLACE|HOME|MOVE_TO|SYNC_GRASP|SYNC_CARRY|SYNC_RELEASE",
+ "station": "table_a", "part": "bar", "params": {...}, "wait_s": 0, "source": "demo|ai|operator"}
+```
+
+- The shield picks the recipe transition matching (arms, skill, station). `wait_s > 0` lets the arm sit in
+  `WAIT_PERMIT` until the transition is enabled; otherwise a disabled transition is rejected at once.
+- Reply: `{"ok": true, "run": id, "transition": name}` or `{"ok": false, "reason": CODE, "detail": ...}`.
+
+Rejection codes: `UNKNOWN_SKILL`, `NO_TRANSITION`, `ARM_NOT_READY`, `SUPERVISOR_SUSPENDED`, `NOT_ENABLED`
+(with the missing input places), `ZONE_NOT_HELD` (with zone), `UNREACHABLE`, `PAYLOAD_EXCEEDED`, `PERMIT_TIMEOUT`,
+`BAD_PROPOSAL`, `PART_UNVERIFIED`, `STATION_OCCUPIED`.
+
+Operator commands: `/sup/suspend`, `/sup/resume` (reconciles, then IDLE), `/sup/recover {arm}`,
+`/sup/operator/confirm {part, place}`, `/sup/reset {recipe}`.
+
+## 4. Events (bottom-up)
+
+`EVT_SKILL_STARTED`, `EVT_PHASE`, `EVT_ZONE_ENTERED`, `EVT_ZONE_EXITED`, `EVT_SKILL_COMPLETE`,
+`EVT_SKILL_FAILED(code)`, `EVT_CUSTODY_LOST`, `EVT_ARM_FAULT`, `EVT_BYPASS`, `EVT_EVENT_GAP`,
+`EVT_INVARIANT_VIOLATED`, `EVT_SUSPENDED`, `EVT_RESUMED`, `EVT_RECONCILED`.
+
+Skill failure codes: `SIM_REFUSED(error)`, `ARM_FAULT(code)`, `GRASP_NOT_VERIFIED`, `WEIGHT_NOT_VERIFIED`,
+`CUSTODY_LOST`, `PLACE_NOT_VERIFIED`, `MOVE_TIMEOUT`, `SUSPENDED`.
+
+Every firing is traced: `(t, transition, marking_before, proposal, guard_result, marking_after, outcome)`.
+
+## 5. Tokens (typed; the net never changes per part)
+
+```
+arm      {"kind":"arm", "arm":"a"}                                   places READY@a, FAULT@a
+zone     {"kind":"zone", "zone":"H"}  /  {"kind":"zone","zone":"H","by":"a"}   places ZONE_H:free, ZONE_H:a ...
+station  {"kind":"station", "station":"stand_2"}                     place  FREE@stand_2
+part     {"kind":"part", "part":"bar", "sku":"BAR-500x50", "mass":3.4, "size":[0.5,0.05,0.05],
+          "pos":[x,y,z] (believed centre), "grasp":{"arm":"a","dx":-0.15} | null,
+          "status":"verified|unverified|stale", "evidence":{...}, "t": seconds}
+          places PART@<station>, HELD@a, HELD@b, HELD@ab, PART?unverified
+run      {"kind":"run", "skill":..., "vars":{...bound tokens...}}    place RUN:<transition>
+```
+
+Invariants, checked after every firing (a violation suspends the cell):
+
+- **zone mutex** — for each zone Z: tokens in `ZONE_Z:free` + `ZONE_Z:<any arm>` = 1.
+- **arm exclusivity** — each arm token is in exactly one of `READY@x`, `FAULT@x`, or a `RUN:*` binding.
+- **custody conservation** — each part appears exactly once across part places, held places and run bindings.
+
+## 6. Sensor view (what guards may use)
+
+Per arm from `/api/state`: `status`, `fault`, `warnings`, `joints`, `joints_cmd`, `tcp.world`, `tcp_speed`,
+`gripper.width`, `gripper.target`, `gripper.squeeze_n` (jaw force, as from motor current), `wrist.force/torque`,
+`load_kg` (wrist weight), `payload_declared_kg`, `soft_float`, `queued_moves`, `last_done_id`.
+From `/api/events`: `move_start`, `move_done`, `gripper`, `payload`, `soft_float`, `stop`, `fault`, `fault_reset`,
+`reset` (controller-side; `grasp`, `release`, `landed` are contact truth and are stripped).
+
+## 7. Guards and their sensors
+
+| Guard | Sensor(s) | Pass when |
+|---|---|---|
+| Grasp stroke | `gripper.width` | within `[w-6 mm, w+4 mm]` of the part's grasp width (0 means closed on nothing) |
+| Grasp force | `gripper.squeeze_n` | ≥ 50 % of the commanded force |
+| Weight | `load_kg` after a 3 cm test lift | within ±max(0.6 kg, 15 %) of gripper + part share |
+| Custody watchdog | `squeeze_n`, `width`, `load_kg` during every move while holding | stays in window; else `CUSTODY_LOST` |
+| Release | `load_kg` | back to the gripper's own 2.0 kg ± 0.6 |
+| Presence at station | **virtual** proximity sensor (§7a) | reports present within 1.5 s |
+| Zone | nominal kinematics: TCP and wrist sampled along every planned segment | path never enters a zone the arm does not hold |
+| Reach | nominal IK | a solution exists |
+| Payload | part mass / number of holding arms | ≤ 18 kg per arm (20 kg minus gripper) |
+| Arm health | `status`, `fault` | not in fault, every move ends `last_done_id ≥ id` |
+
+### 7a. Virtual I/O
+Stations have proximity sensors the sim does not: `PRESENT@<station>`, derived from sim truth `resting_on`, delayed
+(default 60 ms) and with an optional dropout probability. They are labelled **virtual** everywhere they appear.
+
+## 8. Integrity monitors
+
+- **Bypass** — every `move_start` must carry an id the supervisor issued, every `gripper`/`payload`/`soft_float`/
+  `stop`/`reset` event must match a command it sent. Otherwise: `EVT_BYPASS`, stop the arms, suspend, mark tokens
+  `stale`.
+- **Event gap** — event numbers must be consecutive; a gap (or the 200-event ring overrunning) means the ledger
+  may have missed something: `EVT_EVENT_GAP`, suspend, mark tokens `stale`.
+- **Resume** — `/sup/resume` reconciles every part token from sensors: held if a gripper's stroke and force match,
+  else the one station whose presence sensor is on, else it stays `PART?unverified` for the operator.
+
+## 8a. The world ledger is the cell's, never a recipe's
+
+The ledger tracks **every part and every station in the cell**, whatever recipe is loaded. A recipe is only a
+workflow over it (its initial marking holds arms and zones, nothing about parts). The ledger is never put back to
+an assumed state:
+
+| when | where the ledger comes from | then |
+|---|---|---|
+| supervisor start | the last ledger saved on disk (`supervisor/state/ledger.json`, written on every change); the layout only if there is none | every part `stale` → reconciled from sensors |
+| recipe switch (`/sup/load`) | the current ledger, carried over | reconciled |
+| reset through the supervisor (`/sup/reset`) | the layout (the sim really put the parts there) | reconciled |
+| reset outside it (sim viewer's button) | bypass → suspend; on resume, the layout | reconciled |
+| between tasks, continuously | sensor vs ledger every tick; a disagreement held 1 s re-reconciles that station or gripper | |
+
+Reconciliation per part: held if a gripper's stroke and force fit it; else where the ledger last had it if that
+station's presence sensor is on; else the one unexplained occupied station if exactly one; else `PART?unverified`.
+An occupied station no token explains gets an `unknown@<station>` token that blocks it until an operator
+identifies it (`/sup/operator/confirm`). `FREE@<station>` exists iff nothing is on, bound for, or being taken from
+the station. Every PICK frees its station and every PLACE consumes its target's free token; on top of that a PLACE
+needs the presence sensor to read empty at proposal time (`STATION_OCCUPIED`) and again before the descent.
+A token that is not `verified` can never be bound by a skill (`PART_UNVERIFIED`).
+
+## 9. Auditor metrics (ground truth vs ledger)
+
+`desync_events`, `desync_seconds`, `silent_desyncs` (ledger wrong while no guard had flagged it), `detected_losses`,
+`false_rejects`, `bypasses`, `event_gaps`, `proposals_accepted/rejected` by reason, `decision_ms` (shield) p50/p99.
+
+## 10. Recipes in this version
+
+| Recipe | Scenario | Zone |
+|---|---|---|
+| `s2_handover` | bar: table A → (A) → stand pair 2 → (B) → table B | `H`: x ±0.55, y −0.95…−0.15 |
+| `s1_beam` | beam: stand pair 1 → both arms, soft follower → stand pair 2 | `S`: x ±0.75, y −0.9…0.9, z < 1.0 |
+
+Known limits of v0.1: parts are assumed level with yaw 0 in the plan; the zone check samples the TCP and wrist, not
+whole links (the simulator's own planner still refuses link collisions); telemetry is polled (10 Hz page, 30 Hz
+state), not streamed.

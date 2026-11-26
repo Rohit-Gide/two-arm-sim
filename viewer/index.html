@@ -318,8 +318,15 @@ async function pollEvents() {
   } catch { /* server restarting */ }
   setTimeout(pollEvents, 400);
 }
+// Optional overlay (proposed hook): ?overlay=<url of an ES module> whose default export gets
+// { THREE, scene, S, onState(fn) } and may draw into the scene. Nothing changes without the parameter.
+const overlayHooks = [];
+const overlayUrl = new URLSearchParams(location.search).get("overlay");
+if (overlayUrl) import(overlayUrl).then((m) => m.default({ THREE, scene, S, onState: (fn) => overlayHooks.push(fn) }))
+  .catch((e) => console.warn("overlay failed to load:", e));
 async function pollState() {
-  try { show(await get("/api/state")); } catch { /* server restarting */ }
+  try { const st = await get("/api/state"); show(st); for (const fn of overlayHooks) { try { fn(st); } catch (e) { console.warn(e); } } }
+  catch { /* server restarting */ }
   setTimeout(pollState, 33);
 }
 $("#reset").addEventListener("click", () => post("/api/reset"));
