@@ -34,6 +34,10 @@ ENDPOINTS = [
     ("POST", "/api/stop", "drop every queued move"),
     ("POST", "/api/reset", '{seed?, only?, ideal?} everything back to the start; "seed": n rebuilds the world with another draw of the real-world errors, "ideal": true with none'),
     ("GET", "/api/reality", "the errors in this world: what is true against what the controllers believe"),
+    # extensions (dhawan/testing), proposed as standard: see docs/EXTENSIONS.md
+    ("GET", "/api/io", "presence sensors on every fixture top, suction cup and vacuum pressure per arm"),
+    ("POST", "/api/arm/{a|b}/vacuum", '{action "extend"|"retract"|"on"|"off"} suction cup slide and vacuum (through the valve)'),
+    ("POST", "/api/inject", '{kind "vacuum_leak" {arm, fraction} | "presence_stuck" {sensor, value} | "clear"} test hooks'),
 ]
 
 
@@ -184,6 +188,8 @@ class Api:
                 since = int(query.get("since", 0))
                 with s.lock:
                     return {"events": [e for e in s.events if e["n"] > since], "last_event": s.event_n}
+            if path == "/api/io":
+                return s.io()
             if path == "/api/reality":
                 return s.reality.summary()
             raise SimError(404, "not_found", f"no GET {path}; see GET /api")
@@ -231,6 +237,8 @@ class Api:
                 return self._after(arm, b, s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check))
             if cmd == "gripper":
                 return self._after(arm, b, s.gripper(arm, b.get("width"), b.get("action"), b.get("force")))
+            if cmd == "vacuum":
+                return self._after(arm, b, s.vacuum(arm, b.get("action")))
             if cmd == "soft_float":
                 return s.soft_float(arm, bool(b.get("enabled", True)), float(b.get("stiffness", 0.1)))
             if cmd == "payload":
@@ -261,6 +269,8 @@ class Api:
             T = self._pose(b, None, s.parts[name]["T"][:3, :3])
             r = s.move_part(name, T, b.get("speed", 0.25), check)
             return self._after(r["holders"], b, r)
+        if path == "/api/inject":
+            return s.inject(b.get("kind"), **{k: v for k, v in b.items() if k != "kind"})
         if path == "/api/wait":
             return s.wait(b.get("arms"), float(b.get("timeout", 120)))
         if path == "/api/stop":

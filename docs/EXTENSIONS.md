@@ -1,0 +1,73 @@
+# Simulator extensions (branch `dhawan/testing`): proposed as standard
+
+Step 3a of the architecture document: sensor and actuator realism in the **default scene**, so every scenario built
+on it (S1, S2, and the S3/S4 scenes derived from it) has them. Nothing existing changed name or shape:
+
+- no existing endpoint, field or event was renamed or removed;
+- three endpoints are new (below), and one event type (`vacuum`, a command) and two truth events (`suction_lost`,
+  `inject`) are new in `/api/events`;
+- the new error sources live in `reality.py` like the existing ones: `--ideal` (and `Reality.ideal()`, the default for
+  `Sim()` in tests) has none of them, so an ideal world behaves exactly as before. The 22 original tests pass
+  unchanged; `tests/test_ext.py` adds 7.
+
+## What was added to the cell
+
+| | what | real-world counterpart |
+|---|---|---|
+| Presence sensors | one on each fixture top (`table_a`, `table_b`, `stand_1_l/r`, `stand_2_l/r`): on when a part's underside lies within -6…+15 mm of the top, over the top face | inductive / photoelectric part-present sensor |
+| Suction cup | in the middle of each gripper, between the jaws, on a pneumatic slide: retracted it sits 50 mm above the tcp (above anything the jaws hold); extended its face is 35 mm beyond the tcp, 15 mm beyond the finger tips | combo gripper with a retractable vacuum cup |
+| Vacuum | an ejector with line pressure: evacuates to -0.75 bar on a sealed cup (τ 60 ms), stays near ambient when open to air, blows off when switched off (τ 40 ms). A sealed cup holds the part rigidly (a weld, so the wrist sensor feels the part) until the **tension**, **shear** or **peel moment** passes what the cup holds at the present pressure: 120 N and 120 N × 24 mm at -0.75 bar, less as vacuum falls | vacuum generator + pressure transducer |
+| Valve lag | every gripper, slide and vacuum command acts after the arm's valve lag | solenoid valve + pneumatic line |
+
+Measured consequences (tests and scenario runs): the cup holds the 3.4 kg bar over its centre of mass and the wrist
+weighs it (5.4 kg with the gripper); it peels off 150 mm from the centre (5 N·m); it cannot lift the 20.7 kg beam; a
+leak drops the part; a hard stop while carrying on one cup peels the part (5–13 N·m).
+
+## New reality factors (`GET /api/reality`, `Reality.sample(seed, only=...)`)
+
+| factor | key | default when on |
+|---|---|---|
+| `valve` | `valve_lag_ms` | 30–80 ms per arm (drawn from the seed), ±10 % per command |
+| `noise` | `sensor_noise` | wrist force 1 N, torque 0.05 N·m, jaw width 0.1 mm, jaw force 1 %, vacuum 0.01 bar (σ) |
+| `io` | `presence_delay_ms` | 30 ms |
+
+They are drawn after all existing factors, so a seed's other errors are unchanged. Seed 1: valve lag 73 ms on both arms.
+
+## New endpoints
+
+### `GET /api/io`
+
+```json
+{"ok": true, "t": 12.3,
+ "presence": {"table_a": true, "table_b": false, "stand_1_l": true, "stand_1_r": true, "stand_2_l": false, "stand_2_r": false},
+ "vacuum": {"a": {"cup_extended": true, "cup_retracted": false, "cup_travel_m": 0.0801, "vacuum_on": true,
+                  "pressure_bar": -0.741, "valve_pending": 0}, "b": {"...": "..."}},
+ "injected": {"presence_stuck": {}, "vacuum_leak": {}},
+ "tooling": {"cup": {"radius": 0.02, "max_force": 120.0, "...": "..."}, "cup_face_beyond_tcp_m": 0.035}}
+```
+
+### `POST /api/arm/{a|b}/vacuum`
+
+`{"action": "extend" | "retract" | "on" | "off", "wait"?: true}`, through the arm's valve. Reply:
+`{"ok": true, "action": "on", "duration": 0.31}`. Event `vacuum {action}`. `/api/wait` now also waits for valves,
+the cup slide and the vacuum to settle.
+
+### `POST /api/inject` (test hooks: faults in the physics, not in a client)
+
+`{"kind": "vacuum_leak", "arm": "a", "fraction": 0.6}` · `{"kind": "presence_stuck", "sensor": "stand_2_l", "value": false}` ·
+`{"kind": "clear"}`. Event `inject`.
+
+## Behaviour of existing endpoints, in a world with the new factors
+
+- `gripper`: the jaws start moving after the valve lag; `duration` includes it.
+- `state`: wrist force/torque, jaw width and squeeze carry noise; `gripper.holding` and `parts.*.held_by` include a
+  part held by suction.
+- Note, pre-existing: the jaw drive winds its command from the last *commanded* opening, not from where the jaws
+  stopped on a part, so opening after a grip has a dead time of up to ~0.3 s. Clients must wait for the jaws to move
+  (the supervisor does), or this could be changed upstream.
+
+## Open questions for upstream
+
+- A controlled stop (`stop {"mode": "controlled"}`, decelerate along the path) would let a supervisor stop an arm
+  carrying a part on suction without peeling it. Today the supervisor lets such an arm finish its current move.
+- Presence sensors per fixture are generic; real cells will want sensors placed per recipe (a list in `scene.py`).

@@ -101,9 +101,22 @@ def s2_handover() -> Recipe:
     Z = "H"
     zones = {Z: {"x": [-0.55, 0.55], "y": [-0.95, -0.15], "z": [0.0, 1.6]}}
 
-    def held(arm, dx):
-        return lambda v, res, prm: {"p": {"grasp": {"arm": arm, "dx": dx}, "status": "verified",
-                                          "grip_force": prm.get("force", 500.0), "evidence": res["evidence"]}}
+    def held(arm, dx, tool="jaws"):
+        def upd(v, res, prm):
+            t = prm.get("tool", tool)
+            return {"p": {"grasp": {"arm": arm, "dx": 0.0 if t == "vacuum" else dx, "tool": t}, "status": "verified",
+                          "grip_force": prm.get("force", 500.0), "evidence": res["evidence"]}}
+        return upd
+
+    def a_pick(v, prm):        # S2 as in the architecture document: arm A picks by SUCTION (jaws if asked)
+        if prm.get("tool", "vacuum") == "vacuum":
+            return K.vac_pick_steps("a", v["p"], PARKS["a"])
+        return K.pick_steps("a", v["p"], -0.15, PARKS["a"], prm.get("force", 500.0))
+
+    def a_place(v, prm):
+        if (v["p"].get("grasp") or {}).get("tool") == "vacuum":
+            return K.vac_place_steps("a", v["p"], station_target("stand_2", v["p"]), "stand_2", PARKS["a"])
+        return K.place_steps("a", v["p"], station_target("stand_2", v["p"]), "stand_2", PARKS["a"])
 
     def placed(station):
         return lambda v, res, prm: {"p": {"grasp": None, "status": "verified", "evidence": res["evidence"],
@@ -114,16 +127,14 @@ def s2_handover() -> Recipe:
                inputs=[Arc("READY@a", "arm"), Arc("PART@table_a", "p", {"part": "$part"})],
                ok_out=[Out("READY@a", "arm"), Out("HELD@a", "p"),
                        Out("FREE@table_a", token={"kind": "station", "station": "table_a"})],
-               steps=lambda v, prm: K.pick_steps("a", v["p"], -0.15, PARKS["a"], prm.get("force", 500.0)),
-               update=held("a", -0.15)),
+               steps=a_pick, update=held("a", -0.15, "vacuum")),
         SkillT("A_PLACE", ["a"], "PLACE", "stand_2",
                inputs=[Arc("READY@a", "arm"), Arc("HELD@a", "p", {"part": "$part"}), Arc(f"ZONE_{Z}:free", "z"),
                        Arc("FREE@stand_2", "st")],
                grants=[Out(f"ZONE_{Z}:a", token=_zone_tok(Z, "a"))],
                ok_in=[Arc(f"ZONE_{Z}:a", "lock")],
                ok_out=[Out("READY@a", "arm"), Out("PART@stand_2", "p"), Out(f"ZONE_{Z}:free", token=_zone_tok(Z))],
-               steps=lambda v, prm: K.place_steps("a", v["p"], station_target("stand_2", v["p"]), "stand_2", PARKS["a"]),
-               update=placed("stand_2")),
+               steps=a_place, update=placed("stand_2")),
         SkillT("B_PICK", ["b"], "PICK", "stand_2",
                inputs=[Arc("READY@b", "arm"), Arc("PART@stand_2", "p", {"part": "$part"}), Arc(f"ZONE_{Z}:free", "z")],
                grants=[Out(f"ZONE_{Z}:b", token=_zone_tok(Z, "b"))],
@@ -160,6 +171,11 @@ def s2_handover() -> Recipe:
 ROUTE = (([0, 0.55, 1.1], 0), ([0, 0, 1.2], 25), ([0, -0.55, 1.1], 0), ([0, -0.55, 0.743], 0))
 
 
+def route(turn_deg=25):
+    """The carry, turning the beam turn_deg about the vertical at mid-way."""
+    return tuple((p, turn_deg if y else 0) for p, y in ROUTE)
+
+
 def s1_beam() -> Recipe:
     Z = "S"
     zones = {Z: {"x": [-0.75, 0.75], "y": [-0.9, 0.9], "z": [0.0, 1.0]}}
@@ -178,7 +194,8 @@ def s1_beam() -> Recipe:
                inputs=[Arc("READY@a", "arm_a"), Arc("READY@b", "arm_b"), Arc("HELD@ab", "p", {"part": "$part"}),
                        Arc("FREE@stand_2", "st")],
                ok_out=[Out("READY@a", "arm_a"), Out("READY@b", "arm_b"), Out("HELD@ab@stand_2", "p")],
-               steps=lambda v, prm: K.sync_carry_steps(v["p"], ROUTE, prm.get("follower_soft", True), "stand_2"),
+               steps=lambda v, prm: K.sync_carry_steps(v["p"], route(prm.get("turn_deg", 25)), prm.get("follower_soft", True),
+                                                       "stand_2"),
                update=lambda v, res, prm: {"p": {"pos": station_target("stand_2", v["p"]), "evidence": res["evidence"]}}),
         SkillT("SYNC_RELEASE", both, "SYNC_RELEASE", "stand_2",
                inputs=[Arc("READY@a", "arm_a"), Arc("READY@b", "arm_b"), Arc("HELD@ab@stand_2", "p", {"part": "$part"})],

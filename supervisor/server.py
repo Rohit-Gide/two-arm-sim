@@ -160,13 +160,23 @@ def inject(sup: Supervisor, sim_url: str, b: dict):
     if k == "event_gap":                     # a lost batch of controller events (network drop, ring overrun)
         sup.adapter.inject_event_gap(int(b.get("k", 3)))
         return {"ok": True, "injected": k}
-    if k == "vio_stuck":                     # a proximity sensor stuck on/off
+    if k == "vio_stuck":                     # a presence sensor stuck on/off: in the simulator when it has sensors
+        if sup.adapter.io() is not None:
+            fixtures = [f for f in sup.adapter.io()["presence"] if f.startswith(b["station"])]
+            for f in fixtures:
+                sup.adapter.cmd("/api/inject", kind="presence_stuck", sensor=f, value=bool(b.get("value", False)))
+            return {"ok": True, "injected": k, "sim_sensors": fixtures}
         sup.vio.forced[b["station"]] = bool(b.get("value", False))
         return {"ok": True, "injected": k, "forced": sup.vio.forced}
     if k == "vio_clear":
         sup.vio.forced.clear()
         sup.vio.dropout = 0.0
+        if sup.adapter.io() is not None:
+            sup.adapter.cmd("/api/inject", kind="clear")
         return {"ok": True, "cleared": True}
+    if k == "vacuum_leak":                   # the cup's seal or hose leaks (in the physics)
+        sup.adapter.cmd("/api/inject", kind="vacuum_leak", arm=b.get("arm", "a"), fraction=float(b.get("fraction", 0.85)))
+        return {"ok": True, "injected": k}
     if k == "vio_dropout":                   # a flickering sensor
         sup.vio.dropout = float(b.get("p", 0.5))
         return {"ok": True, "injected": k, "dropout": sup.vio.dropout}
@@ -181,7 +191,7 @@ def inject(sup: Supervisor, sim_url: str, b: dict):
         except Exception as e:
             return {"ok": True, "injected": k, "sim_error": str(e)}
     return {"ok": False, "error": "unknown_kind", "kinds": ["event_gap", "vio_stuck", "vio_clear", "vio_dropout",
-                                                            "bypass_move"]}
+                                                            "bypass_move", "vacuum_leak"]}
 
 
 def main():

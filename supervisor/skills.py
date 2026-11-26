@@ -26,6 +26,7 @@ import time
 import numpy as np
 
 from twoarm import robot as R
+from twoarm import scene as TS
 
 from . import fsm as F
 from . import kin
@@ -34,6 +35,10 @@ from .adapter import SimRefused
 GRIPPER_KG = 2.0
 TRANSIT_Z = 1.10
 ABOVE = 0.18
+CUP_OFF = TS.CUP_FACE_BEYOND_TCP        # the extended cup's face is this far beyond the tcp (0.035 m)
+SEAL_BAR = -0.50                        # a seal is verified at this vacuum ...
+HOLD_BAR = -0.40                        # ... and custody is lost above this
+VAC_SPEED = 0.4                         # joint-move speed fraction while a part hangs on one cup
 
 
 class SkillFail(Exception):
@@ -86,6 +91,54 @@ def place_steps(arm, p, target, station, park):
         ("verify_presence", station, True),
         ("phase", F.RETREAT),
         ("line", arm, [g[0], g[1], TRANSIT_Z], 0.0, 0.3),
+        ("pose", arm, park, 0.0, 0.6),
+        ("zone_exit", arm),
+    ]
+
+
+def vac_pick_steps(arm, p, park):
+    """Suction on the part's top face over its centre of mass (one cup cannot take a moment)."""
+    top = p["pos"][2] + _part_h(p) / 2
+    g = [p["pos"][0], p["pos"][1], top + CUP_OFF - 0.004]          # 4 mm into the face: the cup's slide gives
+    return [
+        ("phase", F.APPROACH),
+        ("grip", arm, "open", None),
+        ("vacuum", arm, "extend"),
+        ("pose", arm, [g[0], g[1], TRANSIT_Z], 0.0, 0.6),
+        ("line", arm, g, 0.0, 0.1),
+        ("phase", F.ACTION),
+        ("vacuum", arm, "on"),
+        ("phase", F.VERIFY),
+        ("verify_vacuum", arm, SEAL_BAR),
+        ("payload", arm, p["mass"]),
+        ("custody", arm, {"tool": "vacuum", "min_bar": HOLD_BAR}),
+        ("line", arm, [g[0], g[1], g[2] + 0.03], 0.0, 0.1),
+        ("verify_weight", [arm], GRIPPER_KG + p["mass"]),
+        ("phase", F.RETREAT),
+        ("line", arm, [g[0], g[1], TRANSIT_Z], 0.0, 0.3),
+        ("pose", arm, park, 0.0, VAC_SPEED),
+        ("zone_exit", arm),
+    ]
+
+
+def vac_place_steps(arm, p, target, station, park):
+    g = [target[0], target[1], target[2] + _part_h(p) / 2 + CUP_OFF + 0.003]
+    return [
+        ("phase", F.APPROACH),
+        ("pose", arm, [g[0], g[1], TRANSIT_Z], 0.0, VAC_SPEED),
+        ("verify_clear", station),
+        ("line", arm, g, 0.0, 0.12),
+        ("phase", F.ACTION),
+        ("custody", arm, None),
+        ("vacuum", arm, "off"),
+        ("await_vent", arm),
+        ("phase", F.VERIFY),
+        ("verify_release", arm),
+        ("payload", arm, 0.0),
+        ("verify_presence", station, True),
+        ("phase", F.RETREAT),
+        ("line", arm, [g[0], g[1], TRANSIT_Z], 0.0, 0.3),
+        ("vacuum", arm, "retract"),
         ("pose", arm, park, 0.0, 0.6),
         ("zone_exit", arm),
     ]
@@ -241,7 +294,12 @@ class Executor:
             if st["status"] == "fault" or st.get("fault"):
                 raise SkillFail("ARM_FAULT", {"arm": a, "fault": st.get("fault")})
             c = self.custody.get(a)
-            if c:
+            if c and c.get("tool") == "vacuum":
+                pbar = (st.get("vacuum") or {}).get("pressure_bar", 0.0)
+                if pbar > c["min_bar"]:
+                    self.sup.emit("EVT_CUSTODY_LOST", arm=a, pressure_bar=pbar)
+                    raise SkillFail("CUSTODY_LOST", {"arm": a, "tool": "vacuum", "pressure_bar": pbar})
+            elif c:
                 g = st["gripper"]
                 if g["squeeze_n"] < 0.5 * c["force"] or not (c["width"] - 0.008 <= g["width"] <= c["width"] + 0.006):
                     self.sup.emit("EVT_CUSTODY_LOST", arm=a, width=round(g["width"], 4), squeeze_n=g["squeeze_n"])
@@ -285,8 +343,15 @@ class Executor:
                 raise SkillFail("MOVE_TIMEOUT", {"ids": ids, "status": {a: arms[a]["status"] for a in ids}})
             time.sleep(0.02)
 
-    def _await_grip(self, arm, target):
-        end, last, still = time.monotonic() + 4.0, None, 0.0
+    def _await_grip(self, arm, target, duration):
+        """Done when the jaws reach the target, or have MOVED and then stopped (closed on a part). Not before they
+        have moved: the valve lags and the jaw drive may first have to wind back from its last command (the
+        simulator's `duration` covers both), and with sensor noise 'not moving yet' looks like 'stopped'."""
+        t0 = time.monotonic()
+        end = t0 + duration + 2.0
+        s = self._sensors()
+        w0 = s["arms"][arm]["gripper"]["width"]
+        last, still, moved = None, 0.0, False
         time.sleep(0.05)
         while time.monotonic() < end:
             self._abort_check()
@@ -295,15 +360,42 @@ class Executor:
             w = s["arms"][arm]["gripper"]["width"]
             if abs(w - target) < 0.0015:
                 return
-            if last is not None and abs(w - last) < 0.0002:
+            moved = moved or abs(w - w0) > 0.002
+            if moved and last is not None and abs(w - last) < 0.0004:
                 still += 0.03
-                if still >= 0.25:
-                    return                                  # stopped on something
+                if still >= 0.2:
+                    return                                  # moved, then stopped on something
             else:
                 still = 0.0
             last = w
             time.sleep(0.03)
-        raise SkillFail("GRIPPER_TIMEOUT", {"arm": arm})
+        if not moved and abs(w0 - target) < 0.0015:
+            return
+        raise SkillFail("GRIPPER_TIMEOUT", {"arm": arm, "width": w, "target": target, "moved": moved})
+
+    def _poll(self, pred, timeout, code, detail):
+        """Wait (watching health and custody) until pred(sensors) holds; SkillFail(code) after timeout s."""
+        end = time.monotonic() + timeout
+        while True:
+            self._abort_check()
+            s = self._sensors()
+            self._watch(s)
+            if pred(s):
+                return s
+            if time.monotonic() > end:
+                v = s["arms"].get(detail.get("arm"), {}).get("vacuum")
+                raise SkillFail(code, {**detail, "vacuum": v})
+            time.sleep(0.02)
+
+    def _speed_cap(self, arm, speed, line=False):
+        """A part hanging on one suction cup limits how fast the arm may move, whatever skill asked."""
+        c = self.custody.get(arm)
+        if c and c.get("tool") == "vacuum":
+            cap = 0.3 if line else VAC_SPEED
+            if speed > cap:
+                self.evidence.setdefault("speed_capped", []).append({"arm": arm, "asked": speed, "used": cap})
+                return cap
+        return speed
 
     def _recheck(self, arm, step):
         """Defense in depth: re-dry-run this one move from where the arm is now."""
@@ -325,19 +417,22 @@ class Executor:
                 if force:
                     body["force"] = force
                 r = self._send(f"/api/arm/{arm}/gripper", **body)
-                self._await_grip(arm, r["target"])
+                self._await_grip(arm, r["target"], r.get("duration", 1.0))
             elif k == "pose":
                 _, arm, pos, yaw, sp = step
+                sp = self._speed_cap(arm, sp)
                 self._recheck(arm, step)
                 r = self._send(f"/api/arm/{arm}/move_pose", pos=pos, tool_down=yaw, speed=sp)
                 self._await_moves({arm: r["id"]}, r["duration"])
             elif k == "line":
                 _, arm, pos, yaw, sp = step
+                sp = self._speed_cap(arm, sp, line=True)
                 self._recheck(arm, step)
                 r = self._send(f"/api/arm/{arm}/move_line", pos=pos, tool_down=yaw, speed=sp)
                 self._await_moves({arm: r["id"]}, r["duration"])
             elif k == "joint":
                 _, arm, q, sp = step
+                sp = self._speed_cap(arm, sp)
                 self._recheck(arm, step)
                 r = self._send(f"/api/arm/{arm}/move_joint", joints=q, speed=sp)
                 self._await_moves({arm: r["id"]}, r["duration"])
@@ -358,6 +453,21 @@ class Executor:
                 self.part_pos = pos
             elif k == "payload":
                 self._send(f"/api/arm/{step[1]}/payload", mass=step[2])
+            elif k == "vacuum":
+                _, arm, action = step
+                self._send(f"/api/arm/{arm}/vacuum", action=action)
+                if action in ("extend", "retract"):
+                    key = "cup_extended" if action == "extend" else "cup_retracted"
+                    self._poll(lambda s: (s["arms"][arm].get("vacuum") or {}).get(key), 2.0, "CUP_NOT_IN_POSITION",
+                               {"arm": arm, "want": action})
+            elif k == "verify_vacuum":
+                _, arm, bar = step
+                got = self._poll(lambda s: (s["arms"][arm].get("vacuum") or {}).get("pressure_bar", 0.0) <= bar, 1.2,
+                                 "VACUUM_NOT_VERIFIED", {"arm": arm, "want_bar": bar})
+                self.evidence[f"seal_{arm}"] = {"pressure_bar": got["arms"][arm]["vacuum"]["pressure_bar"], "ok": True}
+            elif k == "await_vent":
+                self._poll(lambda s: (s["arms"][step[1]].get("vacuum") or {}).get("pressure_bar", 0.0) > -0.05, 1.5,
+                           "VACUUM_NOT_VENTED", {"arm": step[1]})
             elif k == "soft":
                 self._send(f"/api/arm/{step[1]}/soft_float", enabled=step[2], stiffness=step[3])
             elif k == "custody":
@@ -394,16 +504,16 @@ class Executor:
                 while True:
                     v = self.sup.vio.read().get(station)
                     if v == want:
-                        self.evidence[f"presence_{station}"] = {"virtual": True, "present": v, "ok": True}
+                        self.evidence[f"presence_{station}"] = {"virtual": self.sup.vio.virtual, "present": v, "ok": True}
                         break
                     if time.monotonic() > end:
-                        self.evidence[f"presence_{station}"] = {"virtual": True, "present": v, "ok": False}
+                        self.evidence[f"presence_{station}"] = {"virtual": self.sup.vio.virtual, "present": v, "ok": False}
                         raise SkillFail("PLACE_NOT_VERIFIED", self.evidence[f"presence_{station}"])
                     time.sleep(0.05)
             elif k == "verify_clear":
                 time.sleep(self.sup.vio.delay_s + 0.05)
                 v = self.sup.vio.read().get(step[1])
-                self.evidence[f"clear_{step[1]}"] = {"virtual": True, "present": v, "ok": not v}
+                self.evidence[f"clear_{step[1]}"] = {"virtual": self.sup.vio.virtual, "present": v, "ok": not v}
                 if v:
                     raise SkillFail("STATION_OCCUPIED", {"station": step[1], "virtual_presence": True})
             elif k == "zone_exit":

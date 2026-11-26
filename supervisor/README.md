@@ -5,8 +5,9 @@ A deterministic layer between a Physical AI (here: scripts standing in for one) 
 ledger is wrong. Spec: [`docs/supervisor/CONTRACT.md`](../docs/supervisor/CONTRACT.md). Architecture rationale:
 `../../dual_arm_fanuc_m_20i_sim_to_real_architecture (1).md`.
 
-It uses only the simulator's standard `/api`. The one change outside this folder is an opt-in overlay hook in
-`viewer/index.html` (`?overlay=<module url>`; nothing changes without it), proposed as a standard hook.
+It uses the simulator's standard `/api` plus the additive step-3a extensions (`docs/EXTENSIONS.md`: presence sensors,
+suction cup, valve lag, noise). The viewer has an opt-in overlay hook (`?overlay=<module url>`; nothing changes
+without it), proposed as a standard hook.
 
 ## Run
 
@@ -39,27 +40,34 @@ recovery and the offline check.
 | `demos.py` | the scripted "AI": 2 nominal + 6 fault scenarios |
 | `web/` | live page and 3D overlay |
 
-## Results (26 Nov 2026, realistic-error world seed 1, real time)
+## Results (26 Nov 2026, step 3a world: seed 1 errors + valve lag 73 ms + sensor noise + presence sensors, real time)
 
 | scenario | outcome | what it shows |
 |---|---|---|
-| `s2` | 5 skills ok; 6 bad proposals refused (`NOT_ENABLED`, `UNREACHABLE`, 3 × `ZONE_NOT_HELD`, `ARM_NOT_READY`) | B queued in `WAIT_PERMIT` starts by itself when A leaves zone H |
+| `s2` | 5 skills ok; 6 bad proposals refused (`NOT_ENABLED`, `UNREACHABLE`, 3 × `ZONE_NOT_HELD`, `ARM_NOT_READY`) | A picks by **suction**, B by jaws; B queued in `WAIT_PERMIT` starts by itself when A leaves zone H |
 | `s1` | 3 coupled skills ok | both FSMs in lockstep; soft follower; zone S held by the pair |
-| `f_weak_grip` | `CUSTODY_LOST` on the test lift; recovery re-finds the bar; retry ok | a real loss caught (auditor: 1 caught, 0 silent) |
+| `f_weak_grip` | 12 N jaws: `CUSTODY_LOST` on the test lift; recovery re-finds the bar on table A; retry ok | auditor: 1 loss caught, 0 silent |
+| `f_vacuum_leak` | leak at the pick: `VACUUM_NOT_VERIFIED` before lifting; leak mid-carry: `CUSTODY_LOST`, the bar drops and is re-found by the sensors | the pressure guard catches a drop as it happens |
 | `f_bypass` | direct sim command → `EVT_BYPASS` → stop, suspend, tokens stale → resume reconciles → finished | no command outside the supervisor goes unnoticed |
-| `f_stiff_carry` | `collision_detect` mid-carry → recovery sees both still holding → `HELD@ab` → soft retry ok | recovery without guessing |
-| `f_event_gap` | 3 lost events detected → suspend → reconcile → finished | the ledger never runs on missed events |
-| `f_stuck_sensor` | place not verifiable → part `unverified` → operator confirms → finished | auditor counts 1 false reject (honest cost of a bad sensor) |
+| `f_stiff_carry` | stiff follower and a 45° turn: `collision_detect` → recovery puts B in soft float *before* the reset → `HELD@ab` → retry ok | recovery order matters; with seed 1's errors two stiff arms survive the gentle 25° carry |
+| `f_event_gap` | lost events → suspend (the suction-carrying arm finishes its move instead of braking) → reconcile → finished | the ledger never runs on missed events |
+| `f_stuck_sensor` | stand sensor stuck OFF in the simulator → place not verifiable → `unverified` → operator confirms | auditor counts 1 false reject (the honest cost of a bad sensor) |
 | `f_zone_conflict` | move into a held zone refused while the other arm works | zone mutex at proposal time |
 
-Over all 8 scenarios: 0 ledger desyncs against ground truth, 0 invariant violations, 0 illegal FSM transitions.
-Offline: both recipes proved free of invariant violations and traps over every reachable state (S2: 160, S1: 67),
-failures and recoveries included. The first version of S2 was **not**: the analysis found a recovery deadlock (an arm
-faulting inside a zone while holding the part keeps the lock and could never finish), fixed by re-entry transitions.
+All 9 scenarios: 0 ledger desyncs against ground truth, 0 silent desyncs, 0 invariant violations, 0 illegal FSM
+transitions. Offline: both recipes proved over every reachable state of the whole cell (S2: 483, S1: 143), failures
+and recoveries included. Simulator: 29 tests (22 original, 7 for the extensions).
+
+Correction to earlier numbers: for part of the previous step the simulator answering on :8700 was a separately started
+`./run.sh --ideal`, so some runs reported as "seed 1" ran in the ideal world. Everything above was rerun with the
+step-3a simulator, checked through `GET /api/reality`.
+
+How 3a changed the supervisor: presence comes from the simulator; arm A's skills use the cup (seal, weight, custody by
+pressure, vent); speed is capped while a part hangs on suction; the stop policy and recovery order of CONTRACT §7b/7c;
+waits are driven by real jaw motion (valve lag, jaw dead time); the auditor judges failures 1.5 s later.
 
 Timing, measured: firing or refusing a transition costs ~0.02–0.1 ms; a full shield decision with the kinematic
-dry-run is 2–50 ms (Python). End-to-end reaction is bounded by HTTP polling (state at 30 Hz). The document's
-"< 0.5 ms" holds for the net, not for the loop.
+dry-run is 2–90 ms (Python). End-to-end reaction is bounded by HTTP polling (state and I/O at 30 Hz).
 
 ## The ledger follows the cell, not the recipe
 
@@ -74,6 +82,6 @@ matching the cell.
 
 - Parts are planned level with yaw 0; grasp offsets are per recipe.
 - The zone check samples the TCP and wrist only; the simulator's planner still refuses link collisions.
-- Station presence sensors are virtual (derived from sim truth through a delay); the sim has no conveyor, camera
-  or vacuum EOAT yet, so S3/S4 are not modelled.
+- The sim has no conveyor or camera yet (step 3b) and no process tool (3c), so S3/S4 are not modelled.
+- One suction cup per arm; picks must be over the centre of mass.
 - Telemetry is polled, not streamed. Unit tests for `petri.py`, `fsm.py`, `adapter.py` are still to write.

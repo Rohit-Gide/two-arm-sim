@@ -1,4 +1,4 @@
-# Supervisor contract (v0.1)
+# Supervisor contract (v0.2: step 3a sensors, suction, valve lag)
 
 The executable spec for the safety and execution layer that sits between a Physical AI (or a demo script standing in
 for one) and the two-arm cell. The architecture document explains *why*; this file says *exactly what*: states,
@@ -22,7 +22,7 @@ when they disagree, this file is fixed first.
 | Component | May read | Must not read |
 |---|---|---|
 | Guards, FSM, Petri net | the **sensor view** (§6), virtual I/O (§7), its own command log | `parts.*`, `gripper.holding`, `touching`, `arm_distance`, `grasp`/`release`/`landed` events |
-| Virtual I/O | sim ground truth (`parts.*.resting_on`) through a delay and dropout model | |
+| Virtual I/O (fallback only) | sim ground truth (`parts.*.resting_on`) through a delay and dropout model, when the simulator has no presence sensors | |
 | Auditor | everything | (it never writes to the net) |
 
 Anything that reaches the arms goes through the supervisor. A command the supervisor did not issue is a **bypass**
@@ -88,7 +88,8 @@ Operator commands: `/sup/suspend`, `/sup/resume` (reconciles, then IDLE), `/sup/
 `EVT_INVARIANT_VIOLATED`, `EVT_SUSPENDED`, `EVT_RESUMED`, `EVT_RECONCILED`.
 
 Skill failure codes: `SIM_REFUSED(error)`, `ARM_FAULT(code)`, `GRASP_NOT_VERIFIED`, `WEIGHT_NOT_VERIFIED`,
-`CUSTODY_LOST`, `PLACE_NOT_VERIFIED`, `MOVE_TIMEOUT`, `SUSPENDED`.
+`VACUUM_NOT_VERIFIED`, `VACUUM_NOT_VENTED`, `CUP_NOT_IN_POSITION`, `CUSTODY_LOST`, `PLACE_NOT_VERIFIED`,
+`STATION_OCCUPIED`, `GRIPPER_TIMEOUT`, `FAULT_PERSISTS`, `MOVE_TIMEOUT`, `SUSPENDED`.
 
 Every firing is traced: `(t, transition, marking_before, proposal, guard_result, marking_after, outcome)`.
 
@@ -128,15 +129,31 @@ From `/api/events`: `move_start`, `move_done`, `gripper`, `payload`, `soft_float
 | Weight | `load_kg` after a 3 cm test lift | within ±max(0.6 kg, 15 %) of gripper + part share |
 | Custody watchdog | `squeeze_n`, `width`, `load_kg` during every move while holding | stays in window; else `CUSTODY_LOST` |
 | Release | `load_kg` | back to the gripper's own 2.0 kg ± 0.6 |
-| Presence at station | **virtual** proximity sensor (§7a) | reports present within 1.5 s |
+| Presence at station | the simulator's presence sensors (`GET /api/io`; §7a fallback: virtual) | reports present within 1.5 s |
+| Station clear | presence sensor | empty at proposal time and again before the descent (`STATION_OCCUPIED`) |
+| Suction seal | `vacuum.pressure_bar` | ≤ -0.50 bar within 1.2 s of vacuum on (`VACUUM_NOT_VERIFIED`) |
+| Suction custody | `vacuum.pressure_bar` during every move | stays ≤ -0.40 bar; else `CUSTODY_LOST` |
+| Vented | `vacuum.pressure_bar` | > -0.05 bar after vacuum off |
 | Zone | nominal kinematics: TCP and wrist sampled along every planned segment | path never enters a zone the arm does not hold |
 | Reach | nominal IK | a solution exists |
 | Payload | part mass / number of holding arms | ≤ 18 kg per arm (20 kg minus gripper) |
 | Arm health | `status`, `fault` | not in fault, every move ends `last_done_id ≥ id` |
 
-### 7a. Virtual I/O
-Stations have proximity sensors the sim does not: `PRESENT@<station>`, derived from sim truth `resting_on`, delayed
-(default 60 ms) and with an optional dropout probability. They are labelled **virtual** everywhere they appear.
+### 7a. Presence sensors
+With the simulator's extension (`docs/EXTENSIONS.md`) every fixture top has a presence sensor; a station is occupied
+when any of its fixtures reports it. Without the extension the supervisor falls back to **virtual** sensors derived
+from sim truth `resting_on` through a 60 ms delay, labelled virtual everywhere they appear.
+
+### 7b. Suction and stops
+A part on one suction cup is carried at most at joint speed 0.4 / line speed 0.3 m/s, whatever the skill asked, and
+is picked over its centre of mass (one cup cannot take a moment). Stop policy: an arm carrying a part on suction
+finishes the move it is in (already checked by the shield) instead of braking, because a hard brake peels the part
+(measured 5-13 N.m on a 2.9 N.m cup); every other arm brakes at once (`EVT_STOP_POLICY`).
+
+### 7c. Recovery order
+Release suction that holds no vacuum and wait for the part to settle; if both arms hold one part, put the follower in
+soft float; zero the payload of empty arms; reset faults and check for 0.5 s that they stay clear (3 attempts, else
+`FAULT_PERSISTS`); only then move.
 
 ## 8. Integrity monitors
 
@@ -174,14 +191,16 @@ A token that is not `verified` can never be bound by a skill (`PART_UNVERIFIED`)
 
 `desync_events`, `desync_seconds`, `silent_desyncs` (ledger wrong while no guard had flagged it), `detected_losses`,
 `false_rejects`, `bypasses`, `event_gaps`, `proposals_accepted/rejected` by reason, `decision_ms` (shield) p50/p99.
+A failure is judged 1.5 s after it, when the physics has played out. "Held" in the ground truth means carried (in that
+hand and resting on nothing); "on a station" means lying there, even if loose jaws still touch it.
 
 ## 10. Recipes in this version
 
 | Recipe | Scenario | Zone |
 |---|---|---|
-| `s2_handover` | bar: table A → (A) → stand pair 2 → (B) → table B | `H`: x ±0.55, y −0.95…−0.15 |
+| `s2_handover` | bar: table A → (A, suction over the centre of mass) → stand pair 2 → (B, jaws) → table B | `H`: x ±0.55, y −0.95…−0.15 |
 | `s1_beam` | beam: stand pair 1 → both arms, soft follower → stand pair 2 | `S`: x ±0.75, y −0.9…0.9, z < 1.0 |
 
-Known limits of v0.1: parts are assumed level with yaw 0 in the plan; the zone check samples the TCP and wrist, not
-whole links (the simulator's own planner still refuses link collisions); telemetry is polled (10 Hz page, 30 Hz
-state), not streamed.
+Known limits of v0.2: parts are assumed level with yaw 0 in the plan; one suction cup per arm; the zone check samples
+the TCP and wrist, not whole links (the simulator's own planner still refuses link collisions); telemetry is polled
+(10 Hz page, 30 Hz state and I/O), not streamed.

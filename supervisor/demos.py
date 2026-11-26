@@ -155,12 +155,39 @@ def f_weak_grip(d: Driver):
     """A grips the bar with 12 N per jaw: it slips on the test lift. Custody/weight guards must catch it, recovery
     re-finds the bar on table A from the (virtual) presence sensor, and a proper grip finishes the job."""
     d.reset("s2_handover")
-    _, res = d.run(expect_ok=False, arm="a", skill="PICK", station="table_a", part="bar", params={"force": 12})
+    _, res = d.run(expect_ok=False, arm="a", skill="PICK", station="table_a", part="bar",
+                   params={"tool": "jaws", "force": 12})
     d.log(f"  weak grip outcome: {res}")
     d.post("/sup/recover", arm="a")
     d.await_idle(("a",))
-    d.run(arm="a", skill="PICK", station="table_a", part="bar")
+    d.run(arm="a", skill="PICK", station="table_a", part="bar", params={"tool": "jaws"})
     d.run(arm="a", skill="PLACE", station="stand_2", part="bar")
+
+
+def f_vacuum_leak(d: Driver):
+    """The suction cup's line leaks (in the physics). At the pick the seal never reaches its vacuum: refused before
+    lifting. Fixed and re-picked, the leak returns mid-carry: the pressure guard catches the drop as it happens."""
+    d.reset("s2_handover")
+    d.post("/sup/inject", kind="vacuum_leak", arm="a", fraction=0.6)
+    _, res = d.run(expect_ok=False, arm="a", skill="PICK", station="table_a", part="bar")
+    d.log(f"  pick with a leaking cup: {res}")
+    d.post("/sup/recover", arm="a")                  # vacuum off, cup up; THEN the line is repaired
+    d.await_idle(("a",))
+    d.post("/sup/inject", kind="vio_clear")
+    st = d.state()
+    d.log(f"  bar in the ledger at {[w['place'] + ' ' + w['status'] for w in st['world'] if w['part'] == 'bar']}")
+    d.run(arm="a", skill="PICK", station="table_a", part="bar")
+    r = d.propose(arm="a", skill="PLACE", station="stand_2", part="bar")
+    time.sleep(0.8)
+    d.post("/sup/inject", kind="vacuum_leak", arm="a", fraction=0.9)
+    res, _ = d.await_run(r["run"]) if r.get("run") else (None, None)
+    d.log(f"  carry with the leak back: {res}")
+    d.post("/sup/inject", kind="vio_clear")
+    d.post("/sup/recover", arm="a")
+    d.await_idle(("a",))
+    st = d.state()
+    d.log(f"  bar in the ledger at {[w['place'] + ' ' + w['status'] for w in st['world'] if w['part'] == 'bar']} "
+          f"(where the sensors found it; unverified if it fell where no sensor looks)")
 
 
 def f_bypass(d: Driver):
@@ -195,12 +222,13 @@ def f_bypass(d: Driver):
 
 
 def f_stiff_carry(d: Driver):
-    """S1 with the follower left stiff: the arms fight through the beam until a motor trips. Recover both (they
-    still hold it), reconcile, and finish with a soft follower."""
+    """S1 with the follower left stiff and a 45-degree turn: the arms fight through the beam until a motor trips.
+    Recover both (they still hold it), reconcile, and finish with a soft follower. (With this cell's calibration
+    errors two stiff arms survive the gentle 25-degree carry; the ideal cell does not.)"""
     d.reset("s1_beam")
     d.run(arms=["a", "b"], skill="SYNC_GRASP", station="stand_1", part="beam")
     _, res = d.run(expect_ok=False, arms=["a", "b"], skill="SYNC_CARRY", station="stand_2", part="beam",
-                   params={"follower_soft": False})
+                   params={"follower_soft": False, "turn_deg": 45})
     d.log(f"  stiff carry outcome: {res}")
     d.post("/sup/recover", arms=["a", "b"])
     d.await_idle()
@@ -265,7 +293,7 @@ def f_zone_conflict(d: Driver):
     d.run(arm="b", skill="PLACE", station="table_b", part="bar")
 
 
-SCENARIOS = {"s2": s2, "s1": s1, "f_weak_grip": f_weak_grip, "f_bypass": f_bypass, "f_stiff_carry": f_stiff_carry,
+SCENARIOS = {"s2": s2, "s1": s1, "f_weak_grip": f_weak_grip, "f_vacuum_leak": f_vacuum_leak, "f_bypass": f_bypass, "f_stiff_carry": f_stiff_carry,
              "f_event_gap": f_event_gap, "f_stuck_sensor": f_stuck_sensor, "f_zone_conflict": f_zone_conflict}
 GROUPS = {"faults": [k for k in SCENARIOS if k.startswith("f_")], "all": list(SCENARIOS)}
 

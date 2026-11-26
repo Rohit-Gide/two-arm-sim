@@ -20,9 +20,9 @@ SENSOR_ARM_KEYS = ("status", "fault", "warnings", "joints", "joints_deg", "joint
                    "load_kg", "payload_kg", "payload_declared_kg", "soft_float", "queued_moves", "queued_s", "last_done_id",
                    "motor_load", "following_error_deg")
 CONTROLLER_EVENTS = {"move_start", "move_done", "gripper", "payload", "soft_float", "stop", "fault", "fault_reset",
-                     "reset"}
+                     "reset", "vacuum", "inject"}
 #: events that a command of ours is expected to cause, per (arm, event)
-COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset"}
+COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset", "vacuum", "inject"}
 
 
 class SimRefused(Exception):
@@ -38,6 +38,7 @@ class SimAdapter:
         self.lock = threading.Lock()
         self._state = None
         self._state_t = 0.0
+        self._io = None                   # GET /api/io: presence sensors, suction cup and vacuum (sim extension)
         self.since = 0                    # last event number processed
         self._skip_next = 0               # fault injection: pretend the next k events were lost
         self.events = collections.deque(maxlen=300)      # controller-side events, for the page
@@ -79,8 +80,10 @@ class SimAdapter:
         verb = parts[-1]
         with self.lock:
             self.inflight += 1
-            if verb in ("gripper", "payload", "soft_float", "stop") and arm:
+            if verb in ("gripper", "payload", "soft_float", "stop", "vacuum") and arm:
                 self.expected[(arm, verb)] += 1
+            elif verb == "inject":
+                self.expected[(None, "inject")] += 1
             elif verb == "stop" and parts[1] == "stop":
                 for p in "ab":
                     self.expected[(p, "stop")] += 1
@@ -92,8 +95,10 @@ class SimAdapter:
             out = self._req("POST", path, body)
         except SimRefused:
             with self.lock:                                     # refused: nothing happened, nothing to expect
-                if verb in ("gripper", "payload", "soft_float") and arm:
+                if verb in ("gripper", "payload", "soft_float", "vacuum") and arm:
                     self.expected[(arm, verb)] -= 1
+                elif verb == "inject":
+                    self.expected[(None, "inject")] -= 1
                 elif verb == "reset_fault" and arm:
                     self.expected[(arm, "fault_reset")] -= 1
             raise
@@ -130,8 +135,12 @@ class SimAdapter:
         while not self._stop.is_set():
             try:
                 st = self.get("/api/state")
+                try:
+                    io = self.get("/api/io")
+                except Exception:
+                    io = None                   # a simulator without the extension: virtual presence only
                 with self.lock:
-                    self._state, self._state_t = st, time.monotonic()
+                    self._state, self._state_t, self._io = st, time.monotonic(), io
             except Exception:
                 pass
             time.sleep(self.state_dt)
@@ -147,15 +156,16 @@ class SimAdapter:
     def poll_events_once(self):
         with self.lock:
             expected_since = self.since
-            ask = self.since + self._skip_next
+            skip = self._skip_next                      # an injection that lands mid-poll waits for the next poll
+            ask = self.since + skip
         r = self.get(f"/api/events?since={ask}")
         evs, last = r["events"], r["last_event"]
         with self.lock:
             if last < expected_since:                   # the sim was reset: numbering restarted. Read from 0;
                 self.since = 0                          # the "reset" event itself is judged ours or a bypass then
                 return
-            if last > expected_since:
-                self._skip_next = 0                     # an injected loss has now really cost us events
+            if last > expected_since and skip:
+                self._skip_next = max(0, self._skip_next - skip)    # this poll really lost those events
             first = evs[0]["n"] if evs else last + 1    # events expected_since+1 .. first-1 never reached us
             if last > expected_since and first > expected_since + 1:
                 self.alarms.append(("gap", {"expected": expected_since + 1, "got": evs[0]["n"] if evs else None,
@@ -180,7 +190,7 @@ class SimAdapter:
         if ev == "move_start":
             return e.get("id") in self.issued_moves.get(arm, set())
         if ev in COUNTED:
-            key = (arm, ev) if ev != "reset" else (None, "reset")
+            key = (None, ev) if ev in ("reset", "inject") else (arm, ev)
             if self.expected[key] > 0:
                 self.expected[key] -= 1
                 return True
@@ -237,8 +247,17 @@ class SimAdapter:
             v["gripper"] = {"width": g["width"], "target": g["target"], "squeeze_n": g["squeeze_n"],
                             "force_limit_n": g["force_limit_n"]}
             v["wrist"] = a["wrist"]
+            io = self._io
+            if io:
+                vac = io["vacuum"][p]
+                v["vacuum"] = {"on": vac["vacuum_on"], "pressure_bar": vac["pressure_bar"],
+                               "cup_extended": vac["cup_extended"], "cup_retracted": vac["cup_retracted"]}
             arms[p] = v
         return {"t": st["t"], "arms": arms}
+
+    def io(self):
+        with self.lock:
+            return self._io
 
     def truth(self, st=None):
         st = st or self.raw()
@@ -248,8 +267,10 @@ class SimAdapter:
 
 
 class VirtualIO:
-    """Station proximity sensors the simulator does not have (CONTRACT.md §7a). Built from ground truth with a
-    delay and an optional dropout: the ONLY sanctioned path from truth to a guard, and labelled virtual."""
+    """Station presence sensors. With the simulator's extension (GET /api/io) they are the simulator's own sensors on
+    each fixture top (a station is occupied if any of its fixtures reports it). Without it they fall back to the
+    VIRTUAL sensors of CONTRACT.md §7a: ground truth through a delay, the only sanctioned path from truth to a guard.
+    `forced` and `dropout` stay as supervisor-side faults (a cut cable, a flickering input)."""
 
     def __init__(self, adapter: SimAdapter, stations: dict, delay_s=0.06, dropout=0.0, seed=0):
         self.adapter, self.stations = adapter, stations      # station -> fixture-name prefix in resting_on
@@ -258,7 +279,16 @@ class VirtualIO:
         self.hist = collections.deque(maxlen=200)            # (monotonic t, {station: bool})
         self.forced = {}                                      # station -> bool (fault injection: stuck sensor)
 
+    @property
+    def virtual(self):
+        return self.adapter.io() is None
+
     def sample(self):
+        io = self.adapter.io()
+        if io is not None:
+            val = {s: any(v for k, v in io["presence"].items() if k.startswith(prefix)) for s, prefix in self.stations.items()}
+            self.hist.append((time.monotonic(), val))
+            return
         tr = self.adapter.truth()
         if tr is None:
             return
@@ -272,8 +302,9 @@ class VirtualIO:
         """{station: bool} as the sensors report it now (truth delayed by delay_s, then dropout/stuck faults)."""
         now = time.monotonic()
         val = None
+        delay = 0.0 if not self.virtual else self.delay_s           # the simulator's sensors carry their own delay
         for t, v in reversed(self.hist):
-            if t <= now - self.delay_s:
+            if t <= now - delay:
                 val = v
                 break
         if val is None:

@@ -27,6 +27,26 @@ GRIPPER = dict(
     finger=dict(size=(0.04, 0.02, 0.10), z=0.17),        # each finger; its inner face is at +-opening/2
 )
 
+#: (extension, dhawan/testing) a retractable suction cup in the middle of each gripper, between the jaws. Retracted
+#: it sits above anything the jaws hold; extended (pneumatic slide) its face is 15 mm beyond the finger tips, so it can
+#: seal on a part's top face without the fingers touching. A sealed cup holds the part rigidly (a weld constraint, so
+#: the wrist sensor feels the part) until the pull or the peel moment passes what the cup can take at the present line
+#: pressure (sim.py): 120 N and 120 N x 24 mm at -0.75 bar, less as the vacuum falls.
+CUP = dict(
+    radius=0.02, half=0.01,     # cylinder, m
+    z_retracted=0.14,           # cup centre on the tool z axis, retracted: face at 0.15 (tcp is at 0.20)
+    travel=0.085,               # extended: face at 0.235, i.e. 35 mm beyond the tcp, 15 mm beyond the finger tips
+    max_force=120.0,            # N the cup holds at full vacuum (pull-off)
+    peel_arm=0.024,             # m: the moment it holds is max_force x this
+    vacuum_bar=-0.75,           # gauge pressure the ejector reaches on a sealed cup
+    tau_evac=0.06, tau_release=0.04,   # s, pressure time constants (seal / blow-off)
+    mass=0.15,
+)
+CUP_FACE_BEYOND_TCP = CUP["z_retracted"] + CUP["half"] + CUP["travel"] - 0.20     # 0.035 m
+
+#: (extension) presence sensors on fixture tops: a part lying on the fixture (its underside within this of the top)
+PRESENCE_BAND = (-0.006, 0.015)
+
 #: fixed things, each a box standing on the floor: name -> (centre x, centre y, size x, size y, height, colour)
 FIXTURES = {
     "table_a": (-1.05, 1.05, 0.90, 0.60, 0.75, "#8a9099"),
@@ -84,7 +104,7 @@ def _box_mesh(name, size) -> str:
 
 
 TIMESTEP = 0.001                 # s, the physics step (the motors' torque loop runs at this rate too)
-ARM_BODIES = ["base_link", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6", "gripper", "finger_l", "finger_r"]
+ARM_BODIES = ["base_link", "link_1", "link_2", "link_3", "link_4", "link_5", "link_6", "gripper", "finger_l", "finger_r", "cup"]
 
 
 def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict | None = None) -> str:
@@ -140,6 +160,9 @@ def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict |
             s += (f'<body name="{p}:finger_{side}" pos="0 {sign * fs[1] / 2} {g["finger"]["z"]}">'
                   f'<joint name="{p}:finger_{side}" type="slide" axis="0 {sign} 0" range="0 {half}" damping="{gd["finger_damping"]}"/>'
                   f'<geom name="{p}:finger_{side}" class="finger" size="{fs[0] / 2} {fs[1] / 2} {fs[2] / 2}" mass="{gd["finger_mass"]}"/></body>')
+        s += (f'<body name="{p}:cup" pos="0 0 {CUP["z_retracted"]}">'
+              f'<joint name="{p}:cup" type="slide" axis="0 0 1" range="0 {CUP["travel"]}" damping="60"/>'
+              f'<geom name="{p}:cup" class="cup" type="cylinder" size="{CUP["radius"]} {CUP["half"]}" mass="{CUP["mass"]}"/></body>')
         if nominal:
             s += f'<body name="{p}:payload" pos="0 0 {g["tcp_z"]}"><inertial pos="0 0 0" mass="1e-6" diaginertia="1e-9 1e-9 1e-9"/></body>'
         return s + "</body>" + "</body>" * (closing + 1)
@@ -159,7 +182,11 @@ def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict |
                       for jn, _, _ in R.CHAIN)
         act += "".join(f'<position name="{p}:finger_{sd}" joint="{p}:finger_{sd}" kp="{gd["finger_kp"]}" kv="{gd["finger_kv"]}" '
                        f'ctrlrange="0 {half}" forcerange="{-gd["grip_force"]} {gd["grip_force"]}"/>' for sd in "lr")
+        act += f'<position name="{p}:cup" joint="{p}:cup" kp="30000" kv="600" ctrlrange="0 {CUP["travel"]}"/>'
         eq = f'<joint joint1="{p}:finger_l" joint2="{p}:finger_r"/>'  # the two jaws are geared together
+        if not nominal and not geometry:                         # suction: switched on per part when the cup seals
+            eq += "".join(f'<weld name="{p}:vac:{k}" body1="{p}:cup" body2="part:{k}" active="false" solref="0.004 1"/>'
+                          for k in PARTS)
         sens = f'<force name="{p}:force" site="{p}:ft"/><torque name="{p}:torque" site="{p}:ft"/>'
         return ex, act, eq, sens
 
@@ -179,6 +206,7 @@ def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict |
   <default class="arm"><geom type="mesh" margin="{0.15 if geometry else 0}" friction="{fr["arm"]}"/></default>
   <default class="finger"><geom type="box" friction="{fr["finger_pad"]} 0.02 0.0005" condim="4" solref="0.004 1"/></default>
   <default class="solid"><geom type="box" friction="{fr["metal"]}" solref="0.004 1"/></default>
+  <default class="cup"><geom friction="1.0 0.02 0.001" condim="4" solref="0.004 1"/></default>
 </default>
 <asset>{meshes}</asset>
 <worldbody>

@@ -67,6 +67,7 @@
         <button data-inject='{"kind":"bypass_move","arm":"a"}'>Bypass: drive A directly</button>
         <button data-inject='{"kind":"event_gap","k":3}'>Lose 3 events</button>
         <button data-inject='{"kind":"vio_stuck","station":"stand_2","value":false}'>Stand sensor stuck OFF</button>
+        <button data-inject='{"kind":"vacuum_leak","arm":"a","fraction":0.85}'>Vacuum leak on A</button>
         <button data-inject='{"kind":"vio_dropout","p":0.5}'>Flicker sensors</button>
         <button data-inject='{"kind":"vio_clear"}'>Clear sensor faults</button>
       </div>
@@ -78,7 +79,7 @@
       <div id="desync" class="mono" style="margin-top:6px;font-size:11.5px"></div></div>
     <div class="card"><h2>Shield decisions</h2><div class="log mono" id="props"></div></div>
     <div class="card"><h2>Events</h2><div class="log mono" id="events"></div></div>
-    <div class="card"><h2>Virtual I/O &amp; sensors</h2><div id="io" class="mono" style="font-size:11.5px"></div></div>
+    <div class="card"><h2>I/O &amp; sensors</h2><div id="io" class="mono" style="font-size:11.5px"></div></div>
   </div>
 </div>
 <script>
@@ -184,9 +185,11 @@ function drawLogs(st) {
     return `<div class="${c}">${t.toFixed(2)} <b>${esc(event)}</b> <span class="dim">${esc(JSON.stringify(rest).slice(0, 180))}</span></div>`;
   }).join("");
   const io = st.vio, s = st.sensors || {};
-  $("#io").innerHTML = `<div>presence (VIRTUAL, ${io.delay_s * 1000} ms delay${io.dropout ? ", dropout " + io.dropout : ""}): ` +
+  $("#io").innerHTML = `<div>presence (${io.virtual ? "VIRTUAL, " + io.delay_s * 1000 + " ms delay" : "simulator sensors"}${io.dropout ? ", dropout " + io.dropout : ""}): ` +
     Object.entries(io.read).map(([k, v]) => `<span class="${v ? "ok" : "dim"}">${k}:${v ? "ON" : "off"}${k in io.forced ? "(stuck)" : ""}</span>`).join("  ") + `</div>` +
-    Object.entries(s).map(([a, v]) => `<div>${a.toUpperCase()}: ${v.status} · jaws ${v.width_mm} mm · squeeze ${v.squeeze_n} N · wrist ${v.load_kg} kg${v.soft ? " · soft " + v.soft : ""}</div>`).join("");
+    Object.entries(s).map(([a, v]) => `<div>${a.toUpperCase()}: ${v.status} · jaws ${v.width_mm} mm · squeeze ${v.squeeze_n} N · wrist ${v.load_kg} kg${v.soft ? " · soft " + v.soft : ""}` +
+      (v.vacuum ? ` · cup ${v.vacuum.cup_extended ? "out" : v.vacuum.cup_retracted ? "in" : "moving"} · vacuum ${v.vacuum.on ? "ON" : "off"} <span class="${v.vacuum.pressure_bar <= -0.4 ? "ok" : ""}">${v.vacuum.pressure_bar} bar</span>` : "") + `</div>`).join("") +
+    (io.sim_io && (Object.keys(io.sim_io.presence_stuck || {}).length || Object.keys(io.sim_io.vacuum_leak || {}).length) ? `<div class="warn">injected in the simulator: ${esc(JSON.stringify(io.sim_io))}</div>` : "");
 }
 
 async function refresh() {

@@ -340,7 +340,9 @@ class Supervisor:
             for tok in held:
                 g = tok.get("grasp") or {}
                 for a in run.arms:
-                    if a in (g.get("arm") or ""):
+                    if a in (g.get("arm") or "") and g.get("tool") == "vacuum":
+                        ex.custody[a] = {"tool": "vacuum", "min_bar": K.HOLD_BAR}
+                    elif a in (g.get("arm") or ""):
                         ex.custody[a] = {"width": tok["size"][1], "force": float(tok.get("grip_force", 200.0))}
         try:
             res = ex.run()
@@ -385,11 +387,7 @@ class Supervisor:
             self.runs.pop(run.id, None)
 
     def _finish_fail(self, run, code, detail):
-        try:                                                # whatever the arm was doing, it stops now
-            for a in run.arms:
-                self.adapter.cmd(f"/api/arm/{a}/stop")
-        except Exception:
-            pass
+        self._stop_arms(run.arms, code)                     # whatever the arm was doing, it stops (policy above)
         truth = self.adapter.truth()
         with self.lk:
             tok = self._run_token(run)
@@ -422,22 +420,49 @@ class Supervisor:
         return None
 
     def _judge_failure(self, run, code, detail, tok, truth):
-        """Auditor: was this failure a real loss the guards caught, or a false reject?"""
-        if truth is None or tok is None:
+        """Auditor: was this failure a real loss the guards caught, or a false reject? Judged 1.5 s later, when the
+        physics has played out (a leaking cup is caught while the part still hangs on it, a moment before it drops)."""
+        if tok is None:
             return
         parts = [v for v in tok["vars"].values() if _is_part(v)]
-        for p in parts:
-            tp = truth["parts"].get(p["part"], {})
+        if not hasattr(self, "_judgements"):
+            self._judgements = []
+        self._judgements.append({"due": time.monotonic() + 1.5, "arms": list(run.arms), "code": code,
+                                 "parts": [p["part"] for p in parts], "station": run.st.station})
+
+    def _judge_pending(self):
+        now = time.monotonic()
+        keep = []
+        for j in getattr(self, "_judgements", []):
+            if now < j["due"]:
+                keep.append(j)
+                continue
+            truth = self.adapter.truth()
+            if truth is None:
+                continue
+            self._judge_now(j, truth)
+        self._judgements = keep
+
+    def _judge_now(self, j, truth):
+        code = j["code"]
+        for name in j["parts"]:
+            tp = truth["parts"].get(name, {})
             held_by = set(tp.get("held_by") or [])
-            if code in ("CUSTODY_LOST", "WEIGHT_NOT_VERIFIED", "GRASP_NOT_VERIFIED"):
-                if set(run.arms) <= held_by:
+            carried = set(j["arms"]) <= held_by and not tp.get("resting_on")    # really in the air, in that hand
+            if code in ("CUSTODY_LOST", "WEIGHT_NOT_VERIFIED", "GRASP_NOT_VERIFIED", "VACUUM_NOT_VERIFIED"):
+                if carried:
                     self.audit["false_rejects"] += 1
+                    self.emit("AUDIT_FALSE_REJECT", code=code, part=name, truth="still held")
+                elif code == "VACUUM_NOT_VERIFIED":
+                    self.emit("AUDIT_CORRECT_REFUSAL", code=code, part=name, truth="never held: refused before lifting")
                 else:
                     self.audit["detected_losses"] += 1
+                    self.emit("AUDIT_LOSS_CAUGHT", code=code, part=name, truth=f"on {tp.get('resting_on')}")
             elif code == "PLACE_NOT_VERIFIED":
-                st = run.st.station
+                st = j["station"]
                 if st and (tp.get("resting_on") or "").startswith(STATIONS[st][2]) and not held_by:
                     self.audit["false_rejects"] += 1
+                    self.emit("AUDIT_FALSE_REJECT", code=code, part=name, truth=f"really on {st}")
 
     # ================================================================== recovery & reconciliation
     def recover(self, arms):
@@ -455,22 +480,54 @@ class Supervisor:
         return {"ok": True, "arms": arms}
 
     def _holding(self, s, a):
+        """Jaws squeezing something, or the cup holding a vacuum (the sensors, not the ledger)."""
         g = s["arms"][a]["gripper"]
-        return g["squeeze_n"] >= 50 and g["width"] > 0.01
+        return (g["squeeze_n"] >= 50 and g["width"] > 0.01) or self._sucking(s, a)
+
+    @staticmethod
+    def _sucking(s, a):
+        return (s["arms"][a].get("vacuum") or {}).get("pressure_bar", 0.0) <= K.HOLD_BAR
+
+    def _settle_and_reset(self, arms):
+        """Make the arms safe to move: release what is not really held, relieve two-arm stress, then clear faults and
+        check they STAY clear. Order matters: a fault reset into a still-stressed closed chain, or a payload change
+        while a part is still dropping, trips the motors again."""
+        ad = self.adapter
+        s = ad.sensors()
+        for a in arms:                                    # a cup without a real vacuum lets go first; wait for the drop
+            v = s["arms"][a].get("vacuum") or {}
+            if v.get("on") and not self._sucking(s, a):
+                ad.cmd(f"/api/arm/{a}/vacuum", action="off")
+        time.sleep(0.8)
+        s = ad.sensors()
+        both = [a for a in ARMS if self._holding(s, a) and not self._sucking(s, a)]
+        if len(both) == 2 and not s["arms"]["b"].get("soft_float"):
+            ad.cmd("/api/arm/b/soft_float", enabled=True, stiffness=0.1)    # one part, two arms: the follower yields
+            self.emit("EVT_RECOVERY_STEP", step="follower B to soft float before the fault reset")
+        for a in arms:
+            if not self._holding(s, a) and s["arms"][a]["payload_declared_kg"]:
+                ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
+        for attempt in range(3):
+            for a in arms:
+                if ad.sensors()["arms"][a].get("fault"):
+                    ad.cmd(f"/api/arm/{a}/reset_fault")
+            time.sleep(0.5)
+            s = ad.sensors()
+            still = {a: s["arms"][a]["fault"] for a in arms if s["arms"][a].get("fault")}
+            if not still:
+                return s
+            self.emit("EVT_RECOVERY_STEP", step=f"fault came back after reset (attempt {attempt + 1})", faults=still)
+        raise K.SkillFail("FAULT_PERSISTS", {"faults": still})
 
     def _recover(self, arms):
         ad = self.adapter
         try:
-            for a in arms:
-                try:
-                    ad.cmd(f"/api/arm/{a}/reset_fault")
-                except SimRefused:
-                    pass
-            time.sleep(0.2)
-            s = ad.sensors()
+            s = self._settle_and_reset(arms)
             free = [a for a in arms if not self._holding(s, a)]
             for a in free:
                 ad.cmd(f"/api/arm/{a}/gripper", action="open")
+                if (s["arms"][a].get("vacuum") or {}).get("on"):
+                    ad.cmd(f"/api/arm/{a}/vacuum", action="off")
                 ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
                 if s["arms"][a].get("soft_float"):
                     ad.cmd(f"/api/arm/{a}/soft_float", enabled=False)
@@ -549,16 +606,28 @@ class Supervisor:
                 if p not in run_places and not t.get("unknown") and (t.get("status") != "verified" or p == UNVERIFIED)]
         explained = {at(p) for p, t in self.net.find(_is_part) if at(p) and t.get("status") == "verified"}
         later = []
+        claimed = {a for p, t in self.net.find(_is_part) if p.startswith("HELD@") and t.get("status") == "verified"
+                   for a in p.split("@")[1]}
+        todo.sort(key=lambda pt: 0 if pt[0].startswith("HELD@") else 1)   # the ledger's own holder has first claim
         for place, tok in todo:
             w = tok["size"][1]
-            holders = [a for a in ARMS if self._holding(s, a) and abs(s["arms"][a]["gripper"]["width"] - w) <= 0.01]
+            mine = set(place.split("@")[1]) if place.startswith("HELD@") else set()
+            holders = [a for a in ARMS if a not in claimed and
+                       (self._sucking(s, a) or (self._holding(s, a) and abs(s["arms"][a]["gripper"]["width"] - w) <= 0.01))]
+            if not mine:                                  # a part the ledger had elsewhere needs the jaws to fit it
+                holders = [a for a in holders if not self._sucking(s, a) or not any(
+                    q.startswith(f"HELD@{a}") for q, _ in todo)]
             hint = at(place) or at(tok.get("last_place") or "")
             if len(holders) == 2:
                 dest, upd = (place if place.startswith("HELD@ab") else "HELD@ab"), {"grasp": {"arm": "ab"}}
+                claimed |= set(holders)
             elif len(holders) == 1:
                 h = holders[0]
+                claimed.add(h)
                 g = tok.get("grasp") or {}
-                dest, upd = f"HELD@{h}", {"grasp": {"arm": h, "dx": g.get("dx", 0.0) if g.get("arm") == h else 0.0}}
+                tool = "vacuum" if self._sucking(s, h) else "jaws"
+                dest, upd = f"HELD@{h}", {"grasp": {"arm": h, "tool": tool,
+                                                    "dx": g.get("dx", 0.0) if g.get("arm") == h and tool == "jaws" else 0.0}}
             elif hint and vio.get(hint) and hint not in explained:
                 dest, upd = f"PART@{hint}", {"grasp": None}
                 explained.add(hint)
@@ -645,11 +714,23 @@ class Supervisor:
         with self.lk:
             changed = self._suspend_locked(reason, detail)
         if changed:
+            self._stop_arms(list(ARMS), reason)
+        return {"ok": True, "mode": self.mode}
+
+    def _stop_arms(self, arms, why):
+        """Stop policy: an arm carrying a part on its suction cup finishes the move it is in (already checked by the
+        shield) instead of braking: a hard brake peels the part off the cup (5-13 N.m on a 2.9 N.m cup, measured).
+        Every other arm brakes at once. The simulator's stop has one mode; a controlled stop is the real fix."""
+        s = self.adapter.sensors()
+        for a in arms:
+            if s and self._sucking(s, a):
+                self.emit("EVT_STOP_POLICY", arm=a, action="finish current move, then hold", why=why,
+                          reason="part on suction: a hard brake would drop it")
+                continue
             try:
-                self.adapter.cmd("/api/stop")
+                self.adapter.cmd(f"/api/arm/{a}/stop")
             except Exception:
                 pass
-        return {"ok": True, "mode": self.mode}
 
     def _suspend_locked(self, reason, detail):
         first = self.mode == AUTO
@@ -667,7 +748,7 @@ class Supervisor:
                 self.fsm[a].force(F.PAUSED, self.now(), reason)
         self.emit("EVT_SUSPENDED", reason=reason, detail=_short(detail))
         if first and reason == "INVARIANT_VIOLATED":
-            threading.Thread(target=lambda: self.adapter.cmd("/api/stop"), daemon=True).start()
+            threading.Thread(target=lambda: self._stop_arms(list(ARMS), reason), daemon=True).start()
         return first
 
     def resume(self):
@@ -726,6 +807,7 @@ class Supervisor:
         self.vio.sample()
         with self.lk:
             self._tick_pending()
+            self._judge_pending()
             self._zone_watch()
             self._consistency_watch()
             self._audit()
@@ -860,13 +942,14 @@ class Supervisor:
             if tp is None:
                 continue
             held = set(tp.get("held_by") or [])
+            resting = tp.get("resting_on")
             if place.startswith("HELD@"):
                 want = set(place.split("@")[1])
-                ok = held == want
+                ok = held == want                          # carried, or clamped while resting: both are "in hand"
                 truth_says = f"held by {sorted(held)}" if held else f"on {tp.get('resting_on')}"
             elif place.startswith("PART@"):
                 prefix = STATIONS[place[5:]][2]
-                ok = not held and (tp.get("resting_on") or "").startswith(prefix)
+                ok = (resting or "").startswith(prefix)        # lying there, even if loose jaws still touch it
                 truth_says = f"held by {sorted(held)}" if held else f"on {tp.get('resting_on')}"
             else:
                 continue
@@ -936,11 +1019,13 @@ class Supervisor:
                 "proposals": list(self.proposals)[-25:],
                 "events": list(self.events)[-60:],
                 "trace": list(net.trace)[-30:],
-                "vio": {"virtual": True, "read": self.vio.read(), "delay_s": self.vio.delay_s, "dropout": self.vio.dropout,
-                        "forced": self.vio.forced},
+                "vio": {"virtual": self.vio.virtual, "read": self.vio.read(), "delay_s": self.vio.delay_s,
+                        "dropout": self.vio.dropout, "forced": self.vio.forced,
+                        "sim_io": (self.adapter.io() or {}).get("injected")},
                 "sensors": None if s is None else {a: {"status": v["status"], "width_mm": round(v["gripper"]["width"] * 1000, 1),
                                                          "squeeze_n": v["gripper"]["squeeze_n"], "load_kg": v["load_kg"],
-                                                         "soft": v.get("soft_float"), "tcp": v["tcp"]["world"]["pos"]}
+                                                         "soft": v.get("soft_float"), "tcp": v["tcp"]["world"]["pos"],
+                                                         "vacuum": v.get("vacuum")}
                                                      for a, v in s["arms"].items()},
                 "metrics": {"accepted": self.metrics["accepted"], "rejected": dict(self.metrics["rejected"]),
                             "runs_ok": self.metrics["runs_ok"], "runs_failed": dict(self.metrics["runs_failed"]),
