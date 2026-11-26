@@ -37,7 +37,10 @@ ENDPOINTS = [
     # extensions (dhawan/testing), proposed as standard: see docs/EXTENSIONS.md
     ("GET", "/api/io", "presence sensors on every fixture top, suction cup and vacuum pressure per arm"),
     ("POST", "/api/arm/{a|b}/vacuum", '{action "extend"|"retract"|"on"|"off"} suction cup slide and vacuum (through the valve)'),
-    ("POST", "/api/inject", '{kind "vacuum_leak" {arm, fraction} | "presence_stuck" {sensor, value} | "clear"} test hooks'),
+    ("POST", "/api/inject", '{kind "vacuum_leak" {arm, fraction} | "presence_stuck" {sensor, value} | "dispense_pressure_drop" {arm, to_bar} | "clear"} test hooks'),
+    ("POST", "/api/conveyor", "{speed? m/s, feed_one? {class?, lane?}, auto? {period_s, count} | false} the belt and its feeder (scene s3_sort)"),
+    ("POST", "/api/arm/{a|b}/dispense", '{action "on"|"off"} the dispensing process (scene s4_process)'),
+    ("GET", "/api/bead", "the bead laid on the process part, in its frame and in the world (scene s4_process)"),
 ]
 
 
@@ -190,6 +193,8 @@ class Api:
                     return {"events": [e for e in s.events if e["n"] > since], "last_event": s.event_n}
             if path == "/api/io":
                 return s.io()
+            if path == "/api/bead":
+                return s.bead_report(query.get("part"))
             if path == "/api/reality":
                 return s.reality.summary()
             raise SimError(404, "not_found", f"no GET {path}; see GET /api")
@@ -237,6 +242,8 @@ class Api:
                 return self._after(arm, b, s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check))
             if cmd == "gripper":
                 return self._after(arm, b, s.gripper(arm, b.get("width"), b.get("action"), b.get("force")))
+            if cmd == "dispense":
+                return s.dispense(arm, b.get("action"))
             if cmd == "vacuum":
                 return self._after(arm, b, s.vacuum(arm, b.get("action")))
             if cmd == "soft_float":
@@ -269,6 +276,8 @@ class Api:
             T = self._pose(b, None, s.parts[name]["T"][:3, :3])
             r = s.move_part(name, T, b.get("speed", 0.25), check)
             return self._after(r["holders"], b, r)
+        if path == "/api/conveyor":
+            return s.conveyor(b.get("speed"), b.get("feed_one"), b.get("auto"))
         if path == "/api/inject":
             return s.inject(b.get("kind"), **{k: v for k, v in b.items() if k != "kind"})
         if path == "/api/wait":

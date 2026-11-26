@@ -16,12 +16,16 @@ import json
 import sys
 
 from .petri import explore, product_safe
-from .recipes import ARMS, REGISTRY, STATIONS, WORLD_PARTS, nominal_world
+from .recipes import ARMS, REGISTRY, WORLDS, _register_scenes
+
+_register_scenes()
 
 UNV = "PART?unverified"
 
 
 def skeleton(recipe):
+    W = WORLDS[recipe.scene]
+    STATIONS, CAP = W.stations, W.capacity
     skills = [st for st in recipe.skills if st.skill not in ("HOME", "MOVE_TO")]
     places = set()
     trs = []
@@ -50,10 +54,12 @@ def skeleton(recipe):
             if o.var == "p":
                 part_places.add(o.place)
         trs.append((st.name + ":ok", ok_c, ok_p))
-        fail_p = {f"FAULT@{a}": 1 for a in st.arms}
-        fail_p[UNV] = 1
-        trs.append((st.name + ":fail", {run: 1}, fail_p))
-        add(run, *cons, *prod, *ok_c, *ok_p, *fail_p)
+        alts = st.fail_skel or [{**{f"FAULT@{a}": 1 for a in st.arms}, UNV: 1}]
+        for i, fail_p in enumerate(alts):                  # what a failure leaves: the recipe's rule or the generic one
+            trs.append((f"{st.name}:fail{i}", {run: 1}, dict(fail_p)))
+            add(*fail_p)
+            part_places.update(p for p in fail_p if p.startswith(("PART@", "HELD@", "BELT", "QUEUE", "PRESENTED")))
+        add(run, *cons, *prod, *ok_c, *ok_p)
     for a in ARMS:
         trs.append((f"RECOVER@{a}", {f"FAULT@{a}": 1}, {f"READY@{a}": 1}))
         add(f"FAULT@{a}", f"READY@{a}")
@@ -65,28 +71,39 @@ def skeleton(recipe):
                 need = {f"READY@{o}": 1 for o in owners}
                 inhib = [h for h in held_places if set(h.split("@")[1]) & set(owners)]
                 trs.append((f"RELEASE_{p}", {p: 1, **need}, {f"ZONE_{z}:free": 1, **need}, inhib))
+    for name, cons, prod, *inh in recipe.skel_internal:    # the supervisor's own transitions (allocation, misses)
+        trs.append((name, dict(cons), dict(prod), *inh))
+        add(*cons, *prod)
+        part_places.update(cons)
+        part_places.update(prod)
     initial = {}
-    for p, _ in recipe.initial + nominal_world():          # the recipe's arms and zones, the WORLD's parts
+    for p, _ in recipe.initial + W.nominal():              # the recipe's arms and zones, the WORLD's parts
         initial[p] = initial.get(p, 0) + 1
         add(p)
-    for p, _ in nominal_world():
+    for p, n in recipe.skel_initial:                       # e.g. parts already on a belt
+        initial[p] = initial.get(p, 0) + n
+        add(p)
+        part_places.add(p)
+    for p, _ in W.nominal():
         part_places.add(p)
     for st in STATIONS:
-        add(f"FREE@{st}", f"PART@{st}")
+        add(f"PART@{st}")
         part_places.add(f"PART@{st}")
-        if not initial.get(f"PART@{st}"):
-            initial[f"FREE@{st}"] = 1
+        if st in CAP:
+            add(f"FREE@{st}")
+            if not initial.get(f"PART@{st}"):
+                initial[f"FREE@{st}"] = 1
     # reconciliation may put an unverified part anywhere a part can be (the skeleton cannot know where it fell)
     for p in part_places:
         st = p.split("@")[-1]
-        if st in STATIONS and p != f"FREE@{st}":                # the reconciler drops the station's free token,
+        if st in CAP and p != f"FREE@{st}":                     # the reconciler drops the station's free token,
             busy = [q for q in places | part_places if q.endswith(f"@{st}") and not q.startswith("FREE")]   # never stacks
             trs.append((f"RECONCILE->{p}+", {UNV: 1, f"FREE@{st}": 1}, {p: 1}, busy))
             trs.append((f"RECONCILE->{p}", {UNV: 1}, {p: 1}, [f"FREE@{st}", *busy]))
         else:
             trs.append((f"RECONCILE->{p}", {UNV: 1}, {p: 1}))
     # a capacity station whose free token was consumed by a failed run gets it back when nothing is on/for it
-    for st in STATIONS:
+    for st in CAP:
         free = f"FREE@{st}"
         holders = [p for p in places if p.endswith(f"@{st}") and p != free]
         runs_with = sorted({f"RUN:{s.name.split('~')[0]}" for s in skills
@@ -99,9 +116,11 @@ def skeleton(recipe):
 
 
 def check(recipe):
+    W = WORLDS[recipe.scene]
     places, initial, trs, part_places = skeleton(recipe)
-    runs_of = {a: [p for p in places if p.startswith("RUN:") and a in next(s.arms for s in recipe.skills
-                                                                            if f"RUN:{s.name}" == p)] for a in ARMS}
+    # an arm's token is in a run whenever that run consumed READY@arm (an interlocked arm counts too)
+    runs_of = {a: [p for p in places if p.startswith("RUN:") and any(
+        arc.place == f"READY@{a}" for s in recipe.skills if f"RUN:{s.name}" == p for arc in s.inputs)] for a in ARMS}
     part_runs = [f"RUN:{s.name}" for s in recipe.skills if any(a.var == "p" for a in s.inputs)]
 
     def invariants(c):
@@ -114,9 +133,10 @@ def check(recipe):
             if n != 1:
                 return f"arm {a}: {n} tokens"
         n = sum(c.get(p, 0) for p in part_places) + c.get(UNV, 0) + sum(c.get(p, 0) for p in part_runs)
-        if n != len(WORLD_PARTS):
-            return f"custody: {n} part tokens, expected {len(WORLD_PARTS)}"
-        for st in STATIONS:
+        want = len(W.parts) + sum(k for _, k in recipe.skel_initial)
+        if n != want:
+            return f"custody: {n} part tokens, expected {want}"
+        for st in W.capacity:
             n = c.get(f"FREE@{st}", 0) + sum(v for p, v in c.items() if p.endswith(f"@{st}") and not p.startswith("FREE"))
             if n > 1:
                 return f"station {st}: {n} (free + parts)"

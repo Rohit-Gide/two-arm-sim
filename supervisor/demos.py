@@ -293,9 +293,133 @@ def f_zone_conflict(d: Driver):
     d.run(arm="b", skill="PLACE", station="table_b", part="bar")
 
 
+# ------------------------------------------------------------------ S3 / S4 (scenes s3_sort, s4_process)
+def _sort_loop(d: Driver, speed, period, count, max_s=240):
+    """The stand-in policy for S3: whenever an arm is free, place what it holds, else take the most downstream part
+    of its queue. It only proposes; the supervisor allocates, guards the intercept and arbitrates the shared zone."""
+    d.reset("s3_sort")
+    d.post("/sup/conveyor", speed=speed, auto={"period_s": period, "count": count})
+    d.log(f"  belt {speed} m/s, a part every {period} s, {count} parts")
+    t0, quiet = time.time(), None
+    asked = {}
+    while time.time() - t0 < max_s:
+        st = d.state()
+        if st["mode"] != "AUTO":
+            d.log(f"  supervisor {st['mode']}: {st['suspend_reason']}")
+            break
+        places = st["places"]
+        busy = {a for r in st["runs"] for a in r["arms"]} | {a for p in st["pending"] for a in p["arms"]}
+        for arm in "ab":
+            if st["fsm"][arm]["state"] == "FAULT" and arm not in busy:
+                d.log(f"  arm {arm} in FAULT: recover (an operator would)")
+                d.post("/sup/recover", arm=arm)
+                continue
+            if arm in busy or st["fsm"][arm]["state"] != "IDLE":
+                continue
+            held = [t for t in places.get(f"HELD@{arm}", []) if t.get("kind") == "part"]
+            if held:
+                d.propose(arm=arm, skill="PLACE", part=held[0]["part"])
+                continue
+            q = sorted(places.get(f"QUEUE@{arm}", []), key=lambda t: t["pos"][1])
+            for tok in q:
+                if asked.get(tok["part"], 0) >= 2:
+                    continue
+                r = d.propose(arm=arm, skill="PICK_BELT", part=tok["part"], wait_s=2.5)
+                if r.get("reason") == "NOT_YET":
+                    break                                  # ask again when it is closer
+                asked[tok["part"]] = asked.get(tok["part"], 0) + 1
+                break
+        live = sum(len(places.get(p, [])) for p in ("BELT", "QUEUE@a", "QUEUE@b", "HELD@a", "HELD@b"))
+        feeding = (st.get("conveyor") or {}).get("feeder")
+        if not feeding and not live and not st["runs"] and not st["pending"]:
+            quiet = quiet or time.time()
+            if time.time() - quiet > 3.0:
+                break
+        else:
+            quiet = None
+        time.sleep(0.2)
+    d.post("/sup/conveyor", speed=0.0, auto=False)
+    st = d.state()
+    d.log(f"  S3 result: {json.dumps(st['s3'])}")
+    d.log(f"  bins: {{{', '.join(f'{p[5:]}: {len(v)}' for p, v in st['places'].items() if p.startswith('PART@bin') and v)}}}")
+
+
+def s3(d: Driver):
+    """S3 nominal: 8 parts at 0.06 m/s, both arms sorting from one belt into class bins."""
+    _sort_loop(d, 0.06, 5.0, 8)
+
+
+def f_s3_rush(d: Driver):
+    """S3 overloaded: 0.15 m/s and a part every 2 s, more than two arms sharing one zone can take. The shield refuses
+    intercepts that are no longer feasible, the ledger follows every missed part into the catch bin, nothing is lost."""
+    _sort_loop(d, 0.15, 2.0, 8)
+
+
+def s4(d: Driver):
+    """S4 nominal: A picks and presents the tray, B seals the four edges while A indexes between them, A places it."""
+    d.reset("s4_seal")
+    d.propose(arm="a", skill="PLACE", station="table_out", part="tray", expect="NOT_ENABLED")    # not even picked
+    d.run(arm="a", skill="PICK", station="table_a", part="tray")
+    d.run(arm="a", skill="PRESENT", part="tray")
+    for side in range(4):
+        r = d.propose(arm="b", skill="DISPENSE", part="tray")
+        if side == 0 and r.get("ok"):
+            time.sleep(2.0)
+            d.propose(arm="a", skill="INDEX", part="tray", expect="NOT_ENABLED")     # A is interlocked while B works
+        if r.get("run"):
+            d.await_run(r["run"])
+        if side < 3:
+            d.run(arm="a", skill="INDEX", part="tray")
+    d.propose(arm="a", skill="INDEX", part="tray", expect="ALL_SIDES_DONE")
+    d.run(arm="a", skill="PLACE", station="table_out", part="tray")
+    _report_s4(d)
+
+
+def f_s4_pressure_drop(d: Driver):
+    """S4 with the sealant supply dropping mid-seam: B pauses (EVT_PROCESS_PAUSE), the seam keeps its progress, A keeps
+    holding; supply restored and B recovered, the seam resumes where the bead stopped and the tray is finished."""
+    d.reset("s4_seal")
+    d.run(arm="a", skill="PICK", station="table_a", part="tray")
+    d.run(arm="a", skill="PRESENT", part="tray")
+    d.run(arm="b", skill="DISPENSE", part="tray")
+    d.run(arm="a", skill="INDEX", part="tray")
+    r = d.propose(arm="b", skill="DISPENSE", part="tray")
+    time.sleep(6.0)
+    d.post("/sup/inject", kind="dispense_pressure_drop", arm="b", to_bar=1.0)
+    res, _ = d.await_run(r["run"])
+    st = d.state()
+    seam = [t for t in st["places"].get("SEAM_TODO", []) if t.get("paused")]
+    d.log(f"  seam after the pause: {seam[0] if seam else None}; A is {st['fsm']['a']['state']}, "
+          f"tray in {[p for p, v in st['places'].items() if any(t.get('part') == 'tray' and t.get('kind') == 'part' for t in v)]}")
+    d.post("/sup/inject", kind="vio_clear")
+    d.post("/sup/recover", arm="b")
+    d.await_idle(("b",))
+    d.run(arm="b", skill="DISPENSE", part="tray")                 # resumes from the progress
+    for side in (2, 3):
+        d.run(arm="a", skill="INDEX", part="tray")
+        d.run(arm="b", skill="DISPENSE", part="tray")
+    d.run(arm="a", skill="PLACE", station="table_out", part="tray")
+    _report_s4(d)
+
+
+def _report_s4(d: Driver):
+    st = d.state()
+    seams = [e.get("evidence", {}).get("seam") for e in st["events"] if e["event"] == "EVT_SKILL_COMPLETE"
+             and e.get("transition", "").startswith("B_DISPENSE")]
+    tray = [(p, t.get("sealed")) for p, v in st["places"].items() for t in v if t.get("part") == "tray" and t.get("kind") == "part"]
+    d.log(f"  seams laid: {[(s['side'], s['from'], s['bead_m']) for s in seams if s]}  bead total "
+          f"{(st.get('dispense') or {}).get('bead_len_m')} m  tray {tray}")
+
+
 SCENARIOS = {"s2": s2, "s1": s1, "f_weak_grip": f_weak_grip, "f_vacuum_leak": f_vacuum_leak, "f_bypass": f_bypass, "f_stiff_carry": f_stiff_carry,
              "f_event_gap": f_event_gap, "f_stuck_sensor": f_stuck_sensor, "f_zone_conflict": f_zone_conflict}
-GROUPS = {"faults": [k for k in SCENARIOS if k.startswith("f_")], "all": list(SCENARIOS)}
+SCENARIOS.update({"s3": s3, "f_s3_rush": f_s3_rush, "s4": s4, "f_s4_pressure_drop": f_s4_pressure_drop})
+#: which simulator scene each scenario needs (the simulator runs one scene: start it with --scene)
+SCENE_OF = {k: ("s3_sort" if k in ("s3", "f_s3_rush") else "s4_process" if k in ("s4", "f_s4_pressure_drop") else "default")
+            for k in SCENARIOS}
+GROUPS = {"faults": [k for k in SCENARIOS if k.startswith("f_") and SCENE_OF[k] == "default"],
+          "all": [k for k in SCENARIOS if SCENE_OF[k] == "default"],
+          "s3_all": ["s3", "f_s3_rush"], "s4_all": ["s4", "f_s4_pressure_drop"]}
 
 
 def main(argv):
@@ -307,6 +431,10 @@ def main(argv):
     for n in names:
         print(f"\n=== {n}: {SCENARIOS[n].__doc__.strip().splitlines()[0] if SCENARIOS[n].__doc__ else ''}")
         d = Driver()
+        scene = d.state().get("scene", "default")
+        if scene != SCENE_OF[n]:
+            print(f"  skipped: needs the simulator in scene {SCENE_OF[n]} (it runs {scene}); start it with --scene {SCENE_OF[n]}")
+            continue
         t0 = time.time()
         try:
             SCENARIOS[n](d)
@@ -320,7 +448,7 @@ def main(argv):
                {p: v for p, v in st["places"].items() if v}, "events": st["events"], "proposals": st["proposals"]}
         stamp = time.strftime("%Y%m%d-%H%M%S")
         (OUT / f"{n}-{stamp}.json").write_text(json.dumps(rec, indent=1, default=str))
-        summary[n] = {"s": rec["seconds"], "ok_runs": st["metrics"]["runs_ok"], "failed": st["metrics"]["runs_failed"],
+        summary[n] = {"s": rec["seconds"], "s3": st.get("s3"), "ok_runs": st["metrics"]["runs_ok"], "failed": st["metrics"]["runs_failed"],
                       "rejected": st["metrics"]["rejected"], "bypasses": st["metrics"]["bypasses"],
                       "gaps": st["metrics"]["event_gaps"], "inv": st["metrics"]["invariant_violations"],
                       "audit": rec["audit"], "decision_ms_p99": st["metrics"]["decision_ms_p99"], "error": err}

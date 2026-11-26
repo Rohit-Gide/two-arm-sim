@@ -20,9 +20,9 @@ SENSOR_ARM_KEYS = ("status", "fault", "warnings", "joints", "joints_deg", "joint
                    "load_kg", "payload_kg", "payload_declared_kg", "soft_float", "queued_moves", "queued_s", "last_done_id",
                    "motor_load", "following_error_deg")
 CONTROLLER_EVENTS = {"move_start", "move_done", "gripper", "payload", "soft_float", "stop", "fault", "fault_reset",
-                     "reset", "vacuum", "inject"}
+                     "reset", "vacuum", "inject", "conveyor", "dispense"}
 #: events that a command of ours is expected to cause, per (arm, event)
-COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset", "vacuum", "inject"}
+COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset", "vacuum", "inject", "conveyor", "dispense"}
 
 
 class SimRefused(Exception):
@@ -80,10 +80,10 @@ class SimAdapter:
         verb = parts[-1]
         with self.lock:
             self.inflight += 1
-            if verb in ("gripper", "payload", "soft_float", "stop", "vacuum") and arm:
+            if verb in ("gripper", "payload", "soft_float", "stop", "vacuum", "dispense") and arm:
                 self.expected[(arm, verb)] += 1
-            elif verb == "inject":
-                self.expected[(None, "inject")] += 1
+            elif verb in ("inject", "conveyor"):
+                self.expected[(None, verb)] += 1
             elif verb == "stop" and parts[1] == "stop":
                 for p in "ab":
                     self.expected[(p, "stop")] += 1
@@ -95,10 +95,10 @@ class SimAdapter:
             out = self._req("POST", path, body)
         except SimRefused:
             with self.lock:                                     # refused: nothing happened, nothing to expect
-                if verb in ("gripper", "payload", "soft_float", "vacuum") and arm:
+                if verb in ("gripper", "payload", "soft_float", "vacuum", "dispense") and arm:
                     self.expected[(arm, verb)] -= 1
-                elif verb == "inject":
-                    self.expected[(None, "inject")] -= 1
+                elif verb in ("inject", "conveyor"):
+                    self.expected[(None, verb)] -= 1
                 elif verb == "reset_fault" and arm:
                     self.expected[(arm, "fault_reset")] -= 1
             raise
@@ -190,7 +190,7 @@ class SimAdapter:
         if ev == "move_start":
             return e.get("id") in self.issued_moves.get(arm, set())
         if ev in COUNTED:
-            key = (None, ev) if ev in ("reset", "inject") else (arm, ev)
+            key = (None, ev) if ev in ("reset", "inject", "conveyor") else (arm, ev)
             if self.expected[key] > 0:
                 self.expected[key] -= 1
                 return True
@@ -248,6 +248,8 @@ class SimAdapter:
                             "force_limit_n": g["force_limit_n"]}
             v["wrist"] = a["wrist"]
             io = self._io
+            if io and io.get("dispense"):
+                v["process"] = io["dispense"].get(p)
             if io:
                 vac = io["vacuum"][p]
                 v["vacuum"] = {"on": vac["vacuum_on"], "pressure_bar": vac["pressure_bar"],

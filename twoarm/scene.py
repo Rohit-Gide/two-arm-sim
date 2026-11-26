@@ -66,6 +66,14 @@ PARTS = {
 }
 
 
+#: (extension) the active scene and its devices; twoarm.scenes.use(name) switches them. Defaults = the given cell.
+SCENE = "default"
+SENSORS = {f: {"top": f} for f in FIXTURES}       # presence sensors: on a fixture's top, or a region (part centre in it)
+CONVEYOR = None
+CAMERA = None
+PROCESS = None
+
+
 def base_T(arm: str) -> np.ndarray:
     x, y, yaw = ARMS[arm]
     return R.T_of(R.rz(yaw), (x, y, 0.0))
@@ -85,6 +93,7 @@ def describe() -> dict:
         "gripper": GRIPPER,
         "fixtures": {k: {"pos": [v[0], v[1], v[4] / 2], "size": [v[2], v[3], v[4]], "color": v[5]} for k, v in FIXTURES.items()},
         "parts": {k: {"size": list(v["size"]), "mass": v["mass"], "color": v["color"]} for k, v in PARTS.items()},
+        # (extension, scenes): the active scene's name is in GET /api/io, its devices in docs/EXTENSIONS.md
         "frames": {"world": "metres, z up, floor z=0", "base": "each arm's base_link on the floor, x forward",
                    "tcp": "tool0 moved tcp_z along its z; jaws close along tcp y"},
     }
@@ -121,7 +130,8 @@ def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict |
     has a motor side (`joint_i`, driven, where the encoder is) and a spring to the link (`flex_i`)."""
     world = world or {}
     bases = world.get("bases") or {p: (x, y, 0.0, yaw) for p, (x, y, yaw) in ARMS.items()}
-    starts = world.get("parts") or {k: (v["pos"], v["yaw"]) for k, v in PARTS.items()}
+    starts = {k: (v["pos"], v["yaw"]) for k, v in PARTS.items()}
+    starts.update({k: v for k, v in (world.get("parts") or {}).items() if k in PARTS})
     flex = None if nominal else world.get("flex")
     lscale = world.get("link_scale") or {}
     fscale = world.get("friction_scale") or {}
@@ -192,11 +202,17 @@ def mjcf(dyn: dict, nominal: bool = False, geometry: bool = False, world: dict |
 
     ex, act, eq, sens = (" ".join(v) for v in zip(*(extras(p) for p in ARMS)))
     fr = dyn["friction"]
+    belt = (CONVEYOR or {}).get("fixture")             # (extension) the belt's own drive does its friction (devices.py)
     fixtures = "" if nominal else "\n".join(
-        f'<geom name="fix:{k}" class="solid" pos="{v[0]} {v[1]} {v[4] / 2}" size="{v[2] / 2} {v[3] / 2} {v[4] / 2}"/>' for k, v in FIXTURES.items())
+        f'<geom name="fix:{k}" class="solid" pos="{v[0]} {v[1]} {v[4] / 2}" size="{v[2] / 2} {v[3] / 2} {v[4] / 2}"'
+        + (' friction="0.001 0.001 0.0001" priority="1"' if k == belt else "") + '/>' for k, v in FIXTURES.items())
+    def extra(k, v):                                       # (extension) more boxes in the same rigid part
+        return "".join(f'<geom name="part:{k}:{e["name"]}" class="solid" pos="{e["pos"][0]} {e["pos"][1]} {e["pos"][2]}" '
+                       f'size="{e["size"][0] / 2} {e["size"][1] / 2} {e["size"][2] / 2}" mass="{e["mass"]}"/>'
+                       for e in v.get("extra", ()))
     parts = "" if nominal else "\n".join(
         f'<body name="part:{k}" pos="{starts[k][0][0]} {starts[k][0][1]} {starts[k][0][2]}" quat="{_quat(R.rz(starts[k][1]))}"><freejoint name="part:{k}"/>'
-        f'<geom name="part:{k}" class="solid" size="{v["size"][0] / 2} {v["size"][1] / 2} {v["size"][2] / 2}" mass="{v["mass"]}"/></body>'
+        f'<geom name="part:{k}" class="solid" size="{v["size"][0] / 2} {v["size"][1] / 2} {v["size"][2] / 2}" mass="{v["mass"]}"/>{extra(k, v)}</body>'
         for k, v in PARTS.items())
     flags = '<flag contact="disable" equality="disable" frictionloss="disable" limit="disable"/>' if nominal else ""
     return f"""<mujoco model="two_arm_cell{'_nominal' if nominal else ''}">

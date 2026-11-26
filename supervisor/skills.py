@@ -254,6 +254,10 @@ def dry_run(steps, q_now: dict, zones: dict, allowed: dict, part_pos=None):
                     pts, q[h] = kin.sweep_line(h, q[h], T1)
                     r = r or check(h, pts)
                 part = np.array(pos, float)
+            elif k in ("intercept_hover", "seam_guess"):          # a dynamic step: checked at its predicted pose
+                arm, pos = s[1], s[-1]
+                pts, q[arm] = kin.sweep_joint(arm, q[arm], kin.ik_near(arm, kin.tool_down_T(pos, 0.0), q[arm]))
+                r = check(arm, pts)
             elif k == "zone_exit":
                 r = None
             else:
@@ -294,7 +298,17 @@ class Executor:
             if st["status"] == "fault" or st.get("fault"):
                 raise SkillFail("ARM_FAULT", {"arm": a, "fault": st.get("fault")})
             c = self.custody.get(a)
-            if c and c.get("tool") == "vacuum":
+            if c and c.get("tool") == "process":
+                pr = st.get("process") or {}
+                lo, hi = c["standoff_mm"]
+                so = pr.get("standoff_mm")
+                if pr.get("pressure_bar", 0.0) < c["min_bar"] or so is None or not (lo <= so <= hi):
+                    prog = self._seam_progress(a)
+                    self.sup.emit("EVT_PROCESS_PAUSE", arm=a, pressure_bar=pr.get("pressure_bar"), standoff_mm=so,
+                                  progress=round(prog, 3))
+                    raise SkillFail("PROCESS_PAUSE", {"arm": a, "pressure_bar": pr.get("pressure_bar"),
+                                                      "standoff_mm": so, "progress": prog})
+            elif c and c.get("tool") == "vacuum":
                 pbar = (st.get("vacuum") or {}).get("pressure_bar", 0.0)
                 if pbar > c["min_bar"]:
                     self.sup.emit("EVT_CUSTODY_LOST", arm=a, pressure_bar=pbar)
@@ -474,9 +488,14 @@ class Executor:
                 self.custody[step[1]] = step[2]
             elif k == "verify_grasp":
                 _, arm, w, force = step
-                g = self._sensors()["arms"][arm]["gripper"]
-                ok_w = w - 0.006 <= g["width"] <= w + 0.004
-                ok_f = g["squeeze_n"] >= 0.5 * force
+                end = time.monotonic() + 1.0                 # the jaw force builds after the jaws stop ("force reached")
+                while True:
+                    g = self._sensors()["arms"][arm]["gripper"]
+                    ok_w = w - 0.006 <= g["width"] <= w + 0.004
+                    ok_f = g["squeeze_n"] >= 0.5 * force
+                    if (ok_w and ok_f) or time.monotonic() > end:
+                        break
+                    time.sleep(0.03)
                 self.evidence[f"grasp_{arm}"] = {"width": round(g["width"], 4), "squeeze_n": g["squeeze_n"],
                                                  "expect_width": w, "ok": ok_w and ok_f}
                 if not (ok_w and ok_f):
@@ -516,6 +535,179 @@ class Executor:
                 self.evidence[f"clear_{step[1]}"] = {"virtual": self.sup.vio.virtual, "present": v, "ok": not v}
                 if v:
                     raise SkillFail("STATION_OCCUPIED", {"station": step[1], "virtual_presence": True})
+            elif k == "lift":
+                _, arm, dz, sp = step
+                p = self._sensors()["arms"][arm]["tcp"]["world"]["pos"]
+                for attempt in range(4):                    # a neighbour pressing on the part clears in a moment
+                    try:
+                        r = self._send(f"/api/arm/{arm}/move_line", pos=[p[0], p[1], p[2] + dz], tool_down=0.0,
+                                       speed=self._speed_cap(arm, sp, line=True))
+                        break
+                    except SkillFail as e:
+                        if e.detail.get("error") != "collision" or attempt == 3:
+                            raise
+                        self.evidence.setdefault("lift_retries", 0)
+                        self.evidence["lift_retries"] += 1
+                        time.sleep(0.15)
+                self._await_moves({arm: r["id"]}, r["duration"])
+            elif k == "intercept_hover":
+                self._intercept_hover(step[1], step[2])
+            elif k == "intercept_descend":
+                self._intercept_descend(step[1], step[2])
+            elif k == "belt_hold":
+                self.sup.belt_hold(self.run_id, step[1])
+            elif k == "dispense_seam":
+                self._dispense_seam(*step[1:6])
             elif k == "zone_exit":
                 self.sup.zone_exit(self.run_id, step[1])
         return {"evidence": self.evidence, "part_pos": self.part_pos}
+
+    # -------------------------------------------------- S3: intercept a part on the moving belt (belt-frame prediction)
+    HOVER_AHEAD_S = 2.2          # aim the hover where the part will be this far ahead
+    HOVER_DZ = 0.08              # hover this high above the contact height
+    DESCENT_LEAD_S = 0.50        # start the descent when the part is this long upstream of the hover point
+
+    def _predict(self, pid, ahead):
+        p = self.sup.s3_predict(pid, ahead)
+        if p is None:
+            raise SkillFail("TRACK_LOST", {"part": pid})
+        return p
+
+    def _stage_out(self, arm):
+        """Abort an intercept cleanly: let go of anything the cup may have caught (it must stay on the belt, where
+        the ledger has it), then leave the shared belt zone to this arm's stage point."""
+        try:
+            self.sup.belt_hold(self.run_id, False)
+            if (self._sensors()["arms"][arm].get("vacuum") or {}).get("on"):
+                self.ad.cmd(f"/api/arm/{arm}/vacuum", action="off")
+                end = time.monotonic() + 1.0
+                while time.monotonic() < end and (self._sensors()["arms"][arm].get("vacuum") or {}).get("pressure_bar", 0) < -0.05:
+                    time.sleep(0.03)
+                time.sleep(0.2)
+        except Exception:
+            pass
+        try:
+            r = self.ad.cmd(f"/api/arm/{arm}/move_pose", pos=self.sup.W.extra["stage"][arm], tool_down=0.0, speed=0.6)
+            self._await_moves({arm: r["id"]}, r["duration"])
+            self.sup.zone_exit(self.run_id, arm)
+        except Exception:
+            pass
+
+    def _intercept_hover(self, arm, pid):
+        pos, top = self._predict(pid, self.HOVER_AHEAD_S)
+        lo, hi = self.sup.W.extra["window"][arm]
+        if pos[1] < lo:
+            raise SkillFail("INTERCEPT_INFEASIBLE", {"part": pid, "predicted_y": round(pos[1], 3), "window": [lo, hi]})
+        self.hover = [pos[0], min(pos[1], hi), top + CUP_OFF + self.HOVER_DZ]     # upstream: wait at the window's edge
+        self.contact_z = top + CUP_OFF - 0.004
+        r = self._send(f"/api/arm/{arm}/move_pose", pos=self.hover, tool_down=0.0, speed=0.7)
+        self._await_moves({arm: r["id"]}, r["duration"])
+        self.evidence["intercept"] = {"part": pid, "hover": [round(v, 3) for v in self.hover]}
+
+    def _intercept_descend(self, arm, pid):
+        """Wait for the part to come to the hover point, then go down to meet it with the vacuum already on."""
+        end = time.monotonic() + 12.0
+        last = time.monotonic()
+        while True:
+            self._abort_check()
+            self._watch(self._sensors())
+            conv = (self.ad.io() or {}).get("conveyor") or {}
+            if conv.get("speed", 1.0) < 0.005:                  # the belt is held (the other arm's pick): the part
+                end += time.monotonic() - last                  # is not late, it is waiting with the belt
+            last = time.monotonic()
+            ahead, _ = self._predict(pid, self.DESCENT_LEAD_S)
+            now, _ = self._predict(pid, 0.0)
+            if now[1] < self.hover[1] - 0.03:                   # it is already past (belt runs toward -y)
+                self._stage_out(arm)
+                raise SkillFail("INTERCEPT_MISSED", {"part": pid, "part_y": round(now[1], 3), "hover_y": round(self.hover[1], 3)})
+            if ahead[1] <= self.hover[1] + 0.004:
+                break
+            if time.monotonic() > end:
+                self._stage_out(arm)
+                raise SkillFail("INTERCEPT_TIMEOUT", {"part": pid})
+            time.sleep(0.01)
+        self._send(f"/api/arm/{arm}/vacuum", action="on")
+        at, _ = self._predict(pid, self.DESCENT_LEAD_S)
+        self.sup.belt_hold(self.run_id, True)                  # interlock: the belt waits while the cup is down
+        r = self._send(f"/api/arm/{arm}/move_line", pos=[at[0], self.hover[1], self.contact_z], tool_down=0.0, speed=0.2)
+        # done the moment the cup seals: a part pinned on a running belt stops the parts behind it
+        t0 = time.monotonic()
+        end = t0 + r["duration"] + 0.8
+        while True:
+            self._abort_check()
+            s = self._sensors()
+            self._watch(s)
+            if (s["arms"][arm].get("vacuum") or {}).get("pressure_bar", 0.0) <= SEAL_BAR:
+                break
+            if time.monotonic() > end:
+                self._stage_out(arm)
+                raise SkillFail("VACUUM_NOT_VERIFIED", {"part": pid, "vacuum": s["arms"][arm].get("vacuum")})
+            time.sleep(0.01)
+        self.evidence["intercept"]["seal_after_s"] = round(time.monotonic() - t0, 2)
+        now, _ = self._predict(pid, 0.0)
+        self.evidence["intercept"]["miss_at_contact_mm"] = round(1000 * float(np.hypot(now[0] - at[0], now[1] - self.hover[1])), 1)
+
+    # -------------------------------------------------- S4: lay one seam on the edge of the held tray facing this arm
+    def _seam_progress(self, arm):
+        seam = getattr(self, "seam", None)
+        if not seam:
+            return 0.0
+        p0, p1, frm = seam
+        tcp = np.array(self._sensors()["arms"][arm]["tcp"]["world"]["pos"][:2])
+        d = p1[:2] - p0[:2]
+        u = float(np.clip((tcp - p0[:2]) @ d / max(1e-9, d @ d), 0.0, 1.0))
+        return round(frm + (1.0 - frm) * u, 4)
+
+    def _dispense_seam(self, arm, holder, side, frm, part):
+        W = self.sup.W
+        ex = W.extra
+        s = self._sensors()
+        T = np.array(s["arms"][holder]["tcp"]["world"]["matrix"])
+        yaw = math.atan2(T[1, 0], T[0, 0])
+        g = part.get("grasp_local", [0.0, 0.0, 0.055])
+        origin = T[:3, 3] - np.array([0.0, 0.0, g[2]])          # the held tray hangs level under the tool
+        hx, hy, hz = (v / 2 for v in part["size"])
+        nl = np.array([math.cos(-yaw), math.sin(-yaw)])        # world +x seen in the tray's frame
+        ins, trim = ex["seam_inset"], ex["seam_trim"]
+        if abs(nl[0]) >= abs(nl[1]):
+            e = math.copysign(hx - ins, nl[0])
+            a0, a1 = np.array([e, -(hy - trim)]), np.array([e, hy - trim])
+        else:
+            e = math.copysign(hy - ins, nl[1])
+            a0, a1 = np.array([-(hx - trim), e]), np.array([hx - trim, e])
+        Rz = np.array([[math.cos(yaw), -math.sin(yaw)], [math.sin(yaw), math.cos(yaw)]])
+        top = origin[2] + hz
+        z = top + ex["standoff"] + CUP_OFF
+        w0, w1 = origin[:2] + Rz @ a0, origin[:2] + Rz @ a1
+        if w0[1] > w1[1]:
+            w0, w1 = w1, w0
+        p0 = np.array([w0[0], w0[1], z])
+        p1 = np.array([w1[0], w1[1], z])
+        start = p0 + frm * (p1 - p0)
+        self.seam = (p0, p1, frm)
+        length = float(np.linalg.norm(p1 - start))
+        self._send(f"/api/arm/{arm}/vacuum", action="extend")
+        self._poll(lambda s: (s["arms"][arm].get("vacuum") or {}).get("cup_extended"), 2.0, "NOZZLE_NOT_OUT", {"arm": arm})
+        for pos, sp, line in (([start[0], start[1], z + 0.05], 0.5, False), (list(start), 0.05, True)):
+            step = ("line" if line else "pose", arm, pos, 0.0, sp)
+            self._recheck(arm, step)
+            r = self._send(f"/api/arm/{arm}/move_{'line' if line else 'pose'}", pos=pos, tool_down=0.0, speed=sp)
+            self._await_moves({arm: r["id"]}, r["duration"])
+        bead0 = (self.ad.io() or {}).get("dispense", {}).get("bead_len_m", 0.0)
+        self._send(f"/api/arm/{arm}/dispense", action="on")
+        self._poll(lambda s: (s["arms"][arm].get("process") or {}).get("pressure_bar", 0.0) >= self.sup.process_min_bar(),
+                   1.5, "PROCESS_PRESSURE_LOW", {"arm": arm})
+        self.custody[arm] = {"tool": "process", "min_bar": self.sup.process_min_bar(), "standoff_mm": (2.0, 12.0)}
+        r = self._send(f"/api/arm/{arm}/move_line", pos=list(p1), tool_down=0.0, speed=0.04)
+        self._await_moves({arm: r["id"]}, r["duration"])
+        self.custody[arm] = None
+        self._send(f"/api/arm/{arm}/dispense", action="off")
+        self._poll(lambda s: (s["arms"][arm].get("process") or {}).get("pressure_bar", 9.0) < 0.5, 2.0,
+                   "PROCESS_NOT_OFF", {"arm": arm})
+        bead = (self.ad.io() or {}).get("dispense", {}).get("bead_len_m", 0.0) - bead0
+        self.evidence["seam"] = {"side": side, "from": frm, "path_m": round(length, 3), "bead_m": round(bead, 3),
+                                 "ok": bead >= 0.85 * length}
+        r = self._send(f"/api/arm/{arm}/move_line", pos=[p1[0], p1[1], z + 0.06], tool_down=0.0, speed=0.15)
+        self._await_moves({arm: r["id"]}, r["duration"])
+        if bead < 0.85 * length:
+            raise SkillFail("BEAD_NOT_VERIFIED", {**self.evidence["seam"], "progress": 1.0 if bead > 0 else frm})

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import collections
 import copy
+
+import numpy as np
 import itertools
 import json
 import statistics
@@ -20,7 +22,9 @@ from .adapter import SimAdapter, SimRefused, VirtualIO
 from .petri import Arc, Net, Out, Transition
 from pathlib import Path
 
-from .recipes import ARMS, PARKS, REGISTRY, STATIONS, WORLD_PARTS, nominal_world, station_target
+from .recipes import ARMS, REGISTRY, WORLDS, _register_scenes
+
+_register_scenes()
 
 UNVERIFIED = "PART?unverified"
 LEDGER_FILE = Path(__file__).resolve().parent / "state" / "ledger.json"
@@ -41,7 +45,7 @@ class Run:
 
 
 class Supervisor:
-    def __init__(self, sim_url="http://127.0.0.1:8700", recipe="s2_handover"):
+    def __init__(self, sim_url="http://127.0.0.1:8700", recipe=None):
         self.adapter = SimAdapter(sim_url)
         self.adapter.start()
         self.lk = threading.RLock()
@@ -53,7 +57,9 @@ class Supervisor:
         self.external_reset = False
         self._persisted_n = -1
         self.adapter.wait_fresh(0, timeout=5.0)
-        world, src = self._read_ledger()
+        scene = (self.adapter.io() or {}).get("scene", "default")
+        recipe = recipe or {"default": "s2_handover", "s3_sort": "s3_sort", "s4_process": "s4_seal"}[scene]
+        world, src = self._read_ledger(scene)
         self.load(recipe, world=world, why=f"startup ({src})")
         threading.Thread(target=self._tick_loop, daemon=True).start()
 
@@ -67,8 +73,14 @@ class Supervisor:
         sensors before anything may use it; nothing is ever assumed back to a reset state."""
         if name not in REGISTRY:
             raise KeyError(f"no recipe {name}; have {list(REGISTRY)}")
+        r = REGISTRY[name]()
+        io = self.adapter.io()
+        scene = (io or {}).get("scene", "default")
+        if r.scene != scene:
+            raise ValueError(f"SCENE_MISMATCH: recipe {name} runs in scene {r.scene}; the simulator runs {scene}")
         with self.lk:
-            self.recipe = r = REGISTRY[name]()
+            self.recipe = r
+            self.W = WORLDS[r.scene]
             self.zones = r.zones
             net = Net()
             for a in ARMS:
@@ -77,13 +89,16 @@ class Supervisor:
             net.add_place(UNVERIFIED)
             for place, tok in r.initial:
                 net.put(place, tok)
-            for st in STATIONS:
+            for st in self.W.stations:
                 net.add_place(f"PART@{st}")
                 net.add_place(f"FREE@{st}")
-            hint = world if world is not None else nominal_world()
+            hint = world if world is not None else self.W.nominal()
             for place, tok in hint:
                 if tok.get("unknown"):
                     continue                                   # unknown objects are re-detected, not remembered
+                if self.W.dynamic and not place.startswith(("PART@", "HELD@")):
+                    self.emit("EVT_LOST_TRACK", part=tok.get("part"), place=place, why="restart: the camera re-finds it")
+                    continue                                   # on a moving belt only the camera knows where it is
                 place = place if place in ("HELD@a", "HELD@b", "HELD@ab") or place.startswith(("PART@", "HELD@ab@")) \
                     else tok.get("last_place") or UNVERIFIED
                 net.put(place, {**tok, "status": "stale"})
@@ -96,7 +111,8 @@ class Supervisor:
                 self.skill_by_name[st.name] = st
             self._add_invariants(net)
             self.net = net
-            self.vio = VirtualIO(self.adapter, {s: STATIONS[s][2] for s in STATIONS})
+            self.vio = VirtualIO(self.adapter, {s: self.W.prefix(s) for s in self.W.stations})
+            self.ext = {}                                      # recipe-private state (on_tick hooks)
             self.fsm = {a: F.ArmFSM(a) for a in ARMS}
             self.runs: dict[int, Run] = {}
             self.pending = []
@@ -132,9 +148,11 @@ class Supervisor:
             out.append((place, copy.deepcopy(tok)))
         return out
 
-    def _read_ledger(self):
+    def _read_ledger(self, scene="default"):
         try:
             d = json.loads(LEDGER_FILE.read_text())
+            if d.get("scene", "default") != scene:
+                return None, f"saved ledger is for scene {d.get('scene', 'default')}: layout hint"
             return [(p, t) for p, t in d["tokens"]], f"ledger saved at {d.get('saved')}"
         except (OSError, ValueError, KeyError):
             return None, "no saved ledger: layout hint"
@@ -148,6 +166,7 @@ class Supervisor:
             LEDGER_FILE.parent.mkdir(exist_ok=True)
             tmp = LEDGER_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps({"saved": time.strftime("%Y-%m-%d %H:%M:%S"), "recipe": self.recipe.name,
+                                       "scene": self.W.scene,
                                        "tokens": self._world_tokens()}, default=str, indent=1))
             tmp.replace(LEDGER_FILE)
         except OSError as e:
@@ -176,10 +195,16 @@ class Supervisor:
             net.add_invariant(f"zone_mutex[{z}]", lambda m, z=z: zone_mutex(m, z))
         for a in ARMS:
             net.add_invariant(f"arm_exclusive[{a}]", lambda m, a=a: arm_excl(m, a))
-        for p in WORLD_PARTS:
+        for p in self.W.parts:
             net.add_invariant(f"custody[{p}]", lambda m, p=p: custody(m, p))
-        for st in STATIONS:
+        for st in self.W.capacity:
             net.add_invariant(f"capacity[{st}]", lambda m, st=st: capacity(m, st))
+
+        def unique(m):
+            ids = [t.get("part") for _, t in net.find(_is_part)]
+            dup = {i for i in ids if ids.count(i) > 1}
+            return f"part ids in the ledger twice: {sorted(dup)}" if dup else None
+        net.add_invariant("custody[unique ids]", unique)
 
     # ================================================================== events
     def emit(self, kind, **detail):
@@ -191,6 +216,33 @@ class Supervisor:
             self.metrics["invariant_violations"] += 1
             self.emit("EVT_INVARIANT_VIOLATED", where=where, violations=bad)
             self._suspend_locked("INVARIANT_VIOLATED", {"where": where, "violations": bad})
+
+    # ================================================================== recipe services
+    def s3_predict(self, pid, ahead=0.0):
+        from . import recipes_s3
+        return recipes_s3.predict(self, pid, ahead)
+
+    def process_min_bar(self):
+        return 3.0
+
+    def belt_hold(self, run_id, on):
+        """Conveyor interlock (S3): the belt pauses while a cup is down on a part (descent to lift-off) and resumes
+        at the commanded speed when no run holds it. A part pinned on a running belt stops the parts behind it."""
+        ext = self.ext.setdefault("belt", {"cmd": 0.0, "holders": set()})
+        h = ext["holders"]
+        before = bool(h)
+        (h.add if on else h.discard)(run_id)
+        if bool(h) != before:
+            self.adapter.cmd("/api/conveyor", speed=0.0 if h else ext["cmd"])
+            self.emit("EVT_BELT_HOLD", on=bool(h), run=run_id)
+
+    def belt_command(self, body):
+        ext = self.ext.setdefault("belt", {"cmd": 0.0, "holders": set()})
+        if "speed" in body:
+            ext["cmd"] = float(body["speed"])
+            if ext["holders"]:
+                body = {k: v for k, v in body.items() if k != "speed"}      # held: it resumes at the new speed
+        return self.adapter.cmd("/api/conveyor", **body) if body else {"ok": True, "held": True}
 
     # ================================================================== zones
     def _zones_held(self, arm):
@@ -283,14 +335,18 @@ class Supervisor:
         p = vars_.get("p")
         if p and (p.get("unknown") or p.get("status") != "verified"):
             return {"ok": False, "reason": "PART_UNVERIFIED", "detail": {"part": p.get("part"), "status": p.get("status")}}
-        if st.skill in ("PLACE", "SYNC_CARRY") and st.station and self.vio.read().get(st.station):
+        if st.skill in ("PLACE", "SYNC_CARRY") and st.station in self.W.capacity and self.vio.read().get(st.station):
             self.emit("EVT_SENSOR_DISAGREES", station=st.station, ledger="free", sensor="occupied")
             return {"ok": False, "reason": "STATION_OCCUPIED",
                     "detail": {"station": st.station, "virtual_presence": True, "ledger_said": "free"}}
         if p and len(arms) == 1 and p["mass"] > 18.0:
             return {"ok": False, "reason": "PAYLOAD_EXCEEDED", "detail": {"part": p["part"], "mass": p["mass"],
                                                                           "limit_kg": 18.0, "hint": "a two-arm skill"}}
-        steps = st.steps(vars_, params)
+        if st.check:
+            bad = st.check(self, vars_, params)
+            if bad:
+                return {"ok": False, "reason": bad[0], "detail": bad[1]}
+        steps = st.steps(vars_, {**params, "_sup": self})      # recipe step builders may read live state
         sens = self.adapter.sensors()
         if sens is None:
             return {"ok": False, "reason": "NO_SENSORS", "detail": "no state from the cell yet"}
@@ -343,7 +399,7 @@ class Supervisor:
                     if a in (g.get("arm") or "") and g.get("tool") == "vacuum":
                         ex.custody[a] = {"tool": "vacuum", "min_bar": K.HOLD_BAR}
                     elif a in (g.get("arm") or ""):
-                        ex.custody[a] = {"width": tok["size"][1], "force": float(tok.get("grip_force", 200.0))}
+                        ex.custody[a] = {"width": tok.get("grasp_width", tok["size"][1]), "force": float(tok.get("grip_force", 200.0))}
         try:
             res = ex.run()
         except K.SkillFail as e:
@@ -388,6 +444,18 @@ class Supervisor:
 
     def _finish_fail(self, run, code, detail):
         self._stop_arms(run.arms, code)                     # whatever the arm was doing, it stops (policy above)
+        if run.id in self.ext.get("belt", {}).get("holders", ()):
+            try:
+                self.belt_hold(run.id, False)
+            except Exception:
+                pass
+        io = self.adapter.io() or {}
+        for a in run.arms:                                  # a process left running is switched off
+            if ((io.get("dispense") or {}).get(a) or {}).get("on"):
+                try:
+                    self.adapter.cmd(f"/api/arm/{a}/dispense", action="off")
+                except Exception:
+                    pass
         truth = self.adapter.truth()
         with self.lk:
             tok = self._run_token(run)
@@ -395,13 +463,18 @@ class Supervisor:
             self.metrics["runs_failed"][code] += 1
             self._judge_failure(run, code, detail, tok, truth)
             if tok is not None:
-                produce = []
-                for v in tok["vars"].values():
-                    if v.get("kind") == "arm":
-                        produce.append((f"FAULT@{v['arm']}", v))
-                    elif _is_part(v):
-                        produce.append((UNVERIFIED, {**v, "status": "stale", "last_place": self._input_place(run.st, v),
-                                                     "evidence": {"failed": code, **(detail if isinstance(detail, dict) else {})}}))
+                if run.st.on_fail:                         # the recipe says what this failure leaves behind
+                    produce = run.st.on_fail(copy.deepcopy(tok["vars"]), code, detail if isinstance(detail, dict) else {})
+                else:
+                    produce = []
+                    for v in tok["vars"].values():
+                        if v.get("kind") == "arm":           # an interlocked arm that was not in the run is unharmed
+                            produce.append((f"FAULT@{v['arm']}" if v["arm"] in run.arms else f"READY@{v['arm']}", v))
+                        elif _is_part(v):
+                            produce.append((UNVERIFIED, {**v, "status": "stale", "last_place": self._input_place(run.st, v),
+                                                         "evidence": {"failed": code, **(detail if isinstance(detail, dict) else {})}}))
+                for place, _ in produce:
+                    self.net.add_place(place)
                 bad = self.net.apply(run.st.name + ":fail", [(f"RUN:{run.st.name}", tok)], produce, t_now=self.now(),
                                      note=code)
                 self._check_inv(bad, run.st.name + ":fail")
@@ -460,7 +533,7 @@ class Supervisor:
                     self.emit("AUDIT_LOSS_CAUGHT", code=code, part=name, truth=f"on {tp.get('resting_on')}")
             elif code == "PLACE_NOT_VERIFIED":
                 st = j["station"]
-                if st and (tp.get("resting_on") or "").startswith(STATIONS[st][2]) and not held_by:
+                if st and st in self.W.stations and self.W.truth_at(tp, st) and not held_by:
                     self.audit["false_rejects"] += 1
                     self.emit("AUDIT_FALSE_REJECT", code=code, part=name, truth=f"really on {st}")
 
@@ -533,7 +606,7 @@ class Supervisor:
                     ad.cmd(f"/api/arm/{a}/soft_float", enabled=False)
                 tcp = s["arms"][a]["tcp"]["world"]["pos"]
                 steps = [("line", a, [tcp[0], tcp[1], max(tcp[2], min(K.TRANSIT_Z, tcp[2] + 0.15))], 0.0, 0.2),
-                         ("pose", a, PARKS[a], 0.0, 0.4)]
+                         ("pose", a, self.W.parks[a], 0.0, 0.4)]
                 with self.lk:
                     allowed = {x: self._zones_held(x) for x in ARMS}
                 for step in steps:
@@ -610,13 +683,20 @@ class Supervisor:
                    for a in p.split("@")[1]}
         todo.sort(key=lambda pt: 0 if pt[0].startswith("HELD@") else 1)   # the ledger's own holder has first claim
         for place, tok in todo:
-            w = tok["size"][1]
-            mine = set(place.split("@")[1]) if place.startswith("HELD@") else set()
-            holders = [a for a in ARMS if a not in claimed and
+            w = tok.get("grasp_width", tok["size"][1])        # where the jaws close on it
+            last = place if place.startswith("HELD@") else (tok.get("last_place") or "")
+            mine = set(last.split("@")[1]) if last.startswith("HELD@") else set()     # the ledger's last holder(s)
+            reach = max(tok["size"]) / 2 + 0.25            # a holder must be AT the part, not just holding something
+
+            def near(a):
+                if a in mine:
+                    return True                           # the ledger's own holder: the part rode with its tool
+                tcp = np.array(s["arms"][a]["tcp"]["world"]["pos"])
+                return float(np.linalg.norm(tcp - np.array(tok["pos"]))) <= reach
+            holders = [a for a in ARMS if a not in claimed and near(a) and
                        (self._sucking(s, a) or (self._holding(s, a) and abs(s["arms"][a]["gripper"]["width"] - w) <= 0.01))]
-            if not mine:                                  # a part the ledger had elsewhere needs the jaws to fit it
-                holders = [a for a in holders if not self._sucking(s, a) or not any(
-                    q.startswith(f"HELD@{a}") for q, _ in todo)]
+            if len(holders) == 2 and any(self._sucking(s, a) for a in holders):
+                holders = [a for a in holders if a in mine] or holders[:1]      # one cup holds one part
             hint = at(place) or at(tok.get("last_place") or "")
             if len(holders) == 2:
                 dest, upd = (place if place.startswith("HELD@ab") else "HELD@ab"), {"grasp": {"arm": "ab"}}
@@ -635,13 +715,13 @@ class Supervisor:
                 later.append((place, tok, holders))
                 continue
             self._move_token(place, tok, dest, {**upd, "status": "verified"}, why, vio, holders, changed)
-        unexplained = [st for st in STATIONS if vio.get(st) and st not in explained
+        unexplained = [st for st in self.W.stations if vio.get(st) and st not in explained
                        and not any(at(p) == st for p, t in self.net.find(_is_part) if t.get("unknown"))]
         for place, tok, holders in later:
             if len(later) == 1 and len(unexplained) == 1:
                 st = unexplained.pop()
                 self._move_token(place, tok, f"PART@{st}", {"status": "verified", "grasp": None,
-                                                             "pos": station_target(st, tok)}, why, vio, holders, changed)
+                                                             "pos": self.W.target(st, tok)}, why, vio, holders, changed)
                 explained.add(st)
             else:
                 self._move_token(place, tok, UNVERIFIED, {"status": "unverified", "candidates": unexplained,
@@ -652,13 +732,13 @@ class Supervisor:
                 continue
             free = list(self.net.places.get(f"FREE@{st}", []))
             tok = {"kind": "part", "part": f"unknown@{st}", "unknown": True, "status": "unverified", "mass": 0.0,
-                   "size": [0, 0, 0], "pos": station_target(st, {"size": [0, 0, 0]}), "grasp": None,
+                   "size": [0, 0, 0], "pos": self.W.target(st, {"size": [0, 0, 0]}), "grasp": None,
                    "evidence": {"source": "presence sensor", "why": why}, "t": round(self.now(), 3)}
             self.net.apply("RECONCILE_UNKNOWN", [(f"FREE@{st}", f) for f in free], [(f"PART@{st}", tok)],
                            t_now=self.now(), note=why)
             self.emit("EVT_UNKNOWN_OBJECT", station=st, why=why)
             changed.append({"part": tok["part"], "from": None, "to": f"PART@{st}", "status": "unverified"})
-        for st in STATIONS:                                      # a station is free iff nothing is on, for, or from it
+        for st in self.W.capacity:                               # a station is free iff nothing is on, for, or from it
             occupied = vio.get(st) or bool(self.net.places.get(f"PART@{st}")) \
                 or any(p.endswith(f"@{st}") and not p.startswith(("FREE", "PART@")) and v for p, v in self.net.places.items()) \
                 or any(any(t.get("kind") == "station" and t.get("station") == st for t in r_t.get("vars", {}).values())
@@ -681,7 +761,7 @@ class Supervisor:
         new = {**tok, **upd, "evidence": {"source": "reconcile", "why": why, "virtual_presence": vio,
                                           "holders": holders}, "t": round(self.now(), 3)}
         if dest.startswith("PART@") and "pos" not in upd and place != dest:
-            new["pos"] = station_target(dest[5:], tok)          # it moved: the station's nominal spot
+            new["pos"] = self.W.target(dest[5:], tok)          # it moved: the station's nominal spot
         self.net.add_place(dest)
         self.net.apply("RECONCILE", [(place, tok)], [(dest, new)], t_now=self.now(), note=why)
         changed.append({"part": tok["part"], "from": place, "to": dest, "status": new["status"]})
@@ -701,7 +781,7 @@ class Supervisor:
             consume = [(p, t)]
             if place.startswith("PART@"):
                 st = place[5:]
-                new["pos"], new["grasp"] = station_target(st, t), None
+                new["pos"], new["grasp"] = self.W.target(st, t), None
                 consume += [(f"FREE@{st}", f) for f in self.net.places.get(f"FREE@{st}", [])]   # atomically occupied
             self.net.add_place(place)
             bad = self.net.apply("OPERATOR_CONFIRM", consume, [(place, new)], t_now=self.now())
@@ -715,6 +795,12 @@ class Supervisor:
             changed = self._suspend_locked(reason, detail)
         if changed:
             self._stop_arms(list(ARMS), reason)
+            if (self.adapter.io() or {}).get("conveyor"):
+                try:                                       # the belt is part of the cell: it stops with it
+                    self.adapter.cmd("/api/conveyor", speed=0.0, auto=False)
+                    self.emit("EVT_STOP_POLICY", device="conveyor", action="stopped, feeder off", why=reason)
+                except Exception:
+                    pass
         return {"ok": True, "mode": self.mode}
 
     def _stop_arms(self, arms, why):
@@ -762,7 +848,7 @@ class Supervisor:
                 self.external_reset = False
                 for place, tok in list(self.net.find(_is_part)):
                     self.net.apply("EXTERNAL_RESET", [(place, tok)], [], t_now=self.now())
-                for place, tok in nominal_world():
+                for place, tok in self.W.nominal():
                     self.net.put(place, {**tok, "status": "stale"})
                 for a in ARMS:                             # a sim reset also cleared faults and sent the arms home
                     for tok in list(self.net.places.get(f"FAULT@{a}", [])):
@@ -806,6 +892,8 @@ class Supervisor:
                 self.suspend("EVENT_GAP", d)
         self.vio.sample()
         with self.lk:
+            if self.recipe.on_tick and self.mode == AUTO:
+                self.recipe.on_tick(self)
             self._tick_pending()
             self._judge_pending()
             self._zone_watch()
@@ -839,7 +927,7 @@ class Supervisor:
                 busy_st.add(src.split("@")[-1])
         busy_arms |= {a for e in self.pending for a in e["arms"]}
         now, found = time.monotonic(), {}
-        for st in STATIONS:
+        for st in self.W.stations:
             if st in busy_st:
                 continue
             ledger = bool(self.net.places.get(f"PART@{st}")) or any(
@@ -948,8 +1036,9 @@ class Supervisor:
                 ok = held == want                          # carried, or clamped while resting: both are "in hand"
                 truth_says = f"held by {sorted(held)}" if held else f"on {tp.get('resting_on')}"
             elif place.startswith("PART@"):
-                prefix = STATIONS[place[5:]][2]
-                ok = (resting or "").startswith(prefix)        # lying there, even if loose jaws still touch it
+                if place[5:] not in self.W.stations:
+                    continue
+                ok = self.W.truth_at(tp, place[5:])           # lying there, even if loose jaws still touch it
                 truth_says = f"held by {sorted(held)}" if held else f"on {tp.get('resting_on')}"
             else:
                 continue
@@ -1038,6 +1127,10 @@ class Supervisor:
                             "fsm_illegal": sum(f.illegal for f in self.fsm.values())},
                 "audit": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in self.audit.items()},
                 "invariants": [n for n, _ in net.invariants],
+                "scene": self.W.scene,
+                "conveyor": (self.adapter.io() or {}).get("conveyor"),
+                "dispense": (self.adapter.io() or {}).get("dispense"),
+                "s3": __import__("supervisor.recipes_s3", fromlist=["stats"]).stats(self) if self.W.scene == "s3_sort" else None,
             }
 
 

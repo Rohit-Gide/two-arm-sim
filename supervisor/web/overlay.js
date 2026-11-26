@@ -10,7 +10,36 @@ export default function overlay({ THREE, scene, S, onState }) {
   root.name = "supervisor-overlay";
   scene.add(root);
   let sim = null;
-  onState((st) => (sim = st));
+  onState((st) => { sim = st; drawSceneExtras(st); });
+
+  // scene extras the stock viewer does not draw: the tray's handle (S4) and the sealant bead laid on it
+  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.08),
+    new THREE.MeshStandardMaterial({ color: "#64748b", roughness: 0.4, metalness: 0.8 }));
+  handle.visible = false; root.add(handle);
+  const beadMat = new THREE.LineBasicMaterial({ color: "#f97316", linewidth: 3 });
+  const beads = new THREE.Group(); root.add(beads);
+  function drawSceneExtras(st) {
+    const tray = st.parts && st.parts.tray;
+    if (!tray) { handle.visible = false; return; }
+    const M = tray.pose.matrix, m = new THREE.Matrix4();
+    m.set(...M[0], ...M[1], ...M[2], ...M[3]);
+    handle.position.set(0, 0, 0.055).applyMatrix4(m);
+    handle.quaternion.setFromRotationMatrix(m);
+    handle.visible = true;
+  }
+  async function beadTick() {
+    try {
+      const b = await fetch("/api/bead").then((r) => r.json());
+      beads.clear();
+      for (const seg of b.segments_world || []) {
+        if (seg.length < 2) continue;
+        const g = new THREE.BufferGeometry().setFromPoints(seg.map((p) => new THREE.Vector3(p[0], p[1], p[2] + 0.004)));
+        beads.add(new THREE.Line(g, beadMat));
+      }
+    } catch {}
+    setTimeout(beadTick, 500);
+  }
+  beadTick();
 
   function label(text, color, scale = 0.0016) {
     const c = document.createElement("canvas");

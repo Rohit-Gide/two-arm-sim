@@ -66,6 +66,39 @@ the cup slide and the vacuum to settle.
   stopped on a part, so opening after a grip has a dead time of up to ~0.3 s. Clients must wait for the jaws to move
   (the supervisor does), or this could be changed upstream.
 
+## Derived scenes (steps 3b and 3c): `--scene s3_sort | s4_process`
+
+Each derived scene keeps the default cell's arms, grippers, suction cups, sensors and error model, and swaps only
+what stands in the cell (`twoarm/scenes.py`). `--scene default` (the default) is the cell as given.
+`GET /api/io` reports `scene`. Devices live in `twoarm/devices.py` and are inactive unless the scene defines them.
+
+### `s3_sort` (S3: parallel pick-and-sort)
+
+| | what |
+|---|---|
+| Belt | `table_belt` between the arms along y (0.44 × 2.6 m, top 0.75 m), running toward -y. It moves what lies on it by **friction**: a force toward the belt speed, at most μ·weight (μ 0.8); the belt surface itself is frictionless to the solver so that force is the only coupling. Encoder `encoder_s`. Ramps at 0.5 m/s². |
+| Feeder | puts parked pool parts (`item0`…`item9`, classes `box` 0.10×0.10×0.08 m 0.9 kg / `flat` 0.16×0.12×0.04 m 0.5 kg) onto the left (x -0.09) or right (x +0.09) lane at y +1.15, when the infeed is clear |
+| Bins | four sort bins (walls as fixtures) and a catch bin past the belt's end; a region presence sensor in each |
+| Camera | over the belt; every 0.1 s it captures the parts in view and publishes the frame after its latency. Reports `class`, `pos`, `yaw_deg`, `size` and the encoder at capture; **never which part it is**. New reality factor `camera`: 120 ms latency, 2 mm / 1° noise, 3 % missed |
+| Belief | in this scene the planner's belief of a loose part follows the part (a camera-equipped cell knows where loose parts are); the default scene keeps its given rule |
+
+`POST /api/conveyor {speed?, feed_one? {class?, lane?}, auto? {period_s, count} | false}`; events `conveyor`
+(command) and `feed` (truth).
+
+### `s4_process` (S4: hold-and-process)
+
+| | what |
+|---|---|
+| Tray | 0.40 × 0.40 × 0.03 m battery tray with a 0.05 m centre handle, 12 kg, on table A (a composite part: extra boxes in one rigid body, `part:tray:handle`) |
+| Outfeed | `table_out` on arm A's side (A holds, so A also unloads; table B is out of A's reach) |
+| Process | on arm B: line pressure (supply 4 bar, on/off through the valve, τ 0.15 s), a nozzle standoff sensor, and a bead laid on the tray's top face where the nozzle runs 2–12 mm above it with ≥ 3 bar; stored in the tray's frame. The nozzle rides on the gripper's slide (where the default scene has its cup): extended, 35 mm beyond the tcp and 15 mm beyond the finger tips |
+
+`POST /api/arm/{a|b}/dispense {action "on"|"off"}`; `GET /api/bead` (segments in the tray's frame and in the world);
+`POST /api/inject {kind "dispense_pressure_drop", arm, to_bar}`; event `dispense`.
+
+Tests: `tests/test_scenes.py` (default scene unchanged; belt transport by friction and camera latency; tray held,
+bead laid, no bead without pressure). 32 tests in all.
+
 ## Open questions for upstream
 
 - A controlled stop (`stop {"mode": "controlled"}`, decelerate along the path) would let a supervisor stop an arm

@@ -24,6 +24,18 @@ part as a ghost box, FSM state per arm, supervisor mode), the live Petri net, bo
 its reason code, events, virtual I/O, and the auditor's tiles. It has buttons for scenarios, fault injection,
 recovery and the offline check.
 
+## The four scenarios and their scenes
+
+The simulator runs one scene at a time; start it with the scene a scenario needs, then the supervisor (it picks the
+recipe for that scene):
+
+```
+./run.sh                          # S1, S2:  python -m supervisor.demos all
+./run.sh --scene s3_sort          # S3:      python -m supervisor.demos s3_all     (s3, f_s3_rush)
+./run.sh --scene s4_process       # S4:      python -m supervisor.demos s4_all     (s4, f_s4_pressure_drop)
+python -m supervisor.server       # in each case
+```
+
 ## Files
 
 | file | what |
@@ -33,7 +45,10 @@ recovery and the offline check.
 | `adapter.py` | the only code that talks to the sim: sensor view vs ground truth, bypass and event-gap detection; virtual presence sensors |
 | `kin.py` | nominal kinematics for the shield's reach and zone dry-run |
 | `skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
-| `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes; re-entry variants |
+| `world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue |
+| `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes; re-entry variants; the registry |
+| `recipes_s3.py` | S3: camera tracking in the belt frame, allocation, intercept guard, missed parts, S3 auditor |
+| `recipes_s4.py` | S4: tray pick/present/index/place, seam tokens, dispense with pause and resume |
 | `core.py` | the supervisor: shield, runs, failure → FAULT, recovery, reconciliation, suspend/resume, zone watcher, auditor |
 | `analysis.py` | offline check: every reachable state, failures included, for invariant violations and traps |
 | `server.py` | `/sup` API, live page, overlay, scenario runner, fault injection |
@@ -69,6 +84,27 @@ waits are driven by real jaw motion (valve lag, jaw dead time); the auditor judg
 Timing, measured: firing or refusing a transition costs ~0.02–0.1 ms; a full shield decision with the kinematic
 dry-run is 2–90 ms (Python). End-to-end reaction is bounded by HTTP polling (state and I/O at 30 Hz).
 
+## Results for S3 and S4 (steps 3b/3c, seed-1 world with valve lag, noise, camera latency, real time)
+
+| scenario | outcome |
+|---|---|
+| `s3` (0.06 m/s, a part every 5 s, 8 parts; 3 runs) | 5–6 sorted, 2–3 missed and followed into the catch bin, 0 wrong bins, 0 failed skills; tracking error vs ground truth 2.8–3.2 mm mean, ~5 mm p95 |
+| `f_s3_rush` (0.15 m/s, every 2 s) | 6 sorted, 2 missed; 4 intercepts refused as no longer feasible (`INTERCEPT_INFEASIBLE`); 0 failed skills |
+| `s4` | 4 seams of 0.338 m (1.35 m bead), A interlocked while B seals (`NOT_ENABLED`), a 5th index refused (`ALL_SIDES_DONE`), tray placed out sealed |
+| `f_s4_pressure_drop` | supply drops mid-seam → `PROCESS_PAUSE`, seam back to to-do with its progress, A keeps holding → B recovered → the seam resumes there; bead total 1.351 m, same as nominal |
+
+All: 0 ledger desyncs, 0 invariant violations. Offline: S3 proved over 1,116 states, S4 over 261.
+
+What building S3/S4 found (fixed, kept as lessons):
+- the offline analysis caught three S4 design faults before any run: an index that borrowed zone P's free token (the
+  zone had no token while the tray turned), failures that lost the seam-done records (the tray could never leave),
+  and re-entry variants that dropped the recipe's failure rules;
+- a part pinned on a running belt stops the parts behind it, and the planner then refuses to lift it: a pick now
+  holds the belt from the cup's descent to lift-off (a conveyor interlock), and ends the moment the cup seals;
+- an aborted intercept must release the cup before it leaves, or it carries off a part the ledger put back on the belt;
+- a holder is matched to a part by where the part is (and who last held it), not only by "some gripper holds something";
+- the shared belt zone is the throughput limit (one arm at the belt at a time); per-lane zones are the next option.
+
 ## The ledger follows the cell, not the recipe
 
 Every part and station in the cell is tracked whatever recipe is loaded; the ledger is saved on every change and
@@ -82,6 +118,7 @@ matching the cell.
 
 - Parts are planned level with yaw 0; grasp offsets are per recipe.
 - The zone check samples the TCP and wrist only; the simulator's planner still refuses link collisions.
-- The sim has no conveyor or camera yet (step 3b) and no process tool (3c), so S3/S4 are not modelled.
 - One suction cup per arm; picks must be over the centre of mass.
+- S3 intercepts hover and descend; there is no line tracking (moving with the belt), hence the belt interlock.
+- S4 coordination is at milestone boundaries (A indexes, then B processes); no continuous coordinated path.
 - Telemetry is polled, not streamed. Unit tests for `petri.py`, `fsm.py`, `adapter.py` are still to write.

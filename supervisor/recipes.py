@@ -5,48 +5,28 @@ The net never names a specific part: transitions bind `$part` from the token, so
 whose token carries its size and mass (CONTRACT.md §5)."""
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable
 
-from twoarm import scene as S
-
 from . import skills as K
 from .petri import Arc, Out
+from .world import DEFAULT as W0
+from .world import WORLDS  # noqa: F401  (re-exported for core and analysis)
 
 ARMS = ("a", "b")
-PARKS = {"a": [-0.45, 0.35, 1.15], "b": [0.75, -0.35, 1.15]}     # outside zone H, and B reaches table B without crossing it
-#: station -> (believed part-centre xy, top z, fixture-name prefix for the virtual presence sensor)
-STATIONS = {
-    "table_a": ([-0.95, 1.00], 0.75, "table_a"),
-    "table_b": ([0.95, -1.00], 0.75, "table_b"),
-    "stand_1": ([0.00, 0.55], 0.70, "stand_1"),
-    "stand_2": ([0.00, -0.55], 0.70, "stand_2"),
-}
-
-
-def part_token(name, station, sku):
-    p = S.PARTS[name]
-    xy, top, _ = STATIONS[station]
-    if name == "bar" and station == "table_a":
-        xy = list(p["pos"][:2])                             # the layout's own number
-    return {"kind": "part", "part": name, "sku": sku, "mass": p["mass"], "size": list(p["size"]),
-            "pos": [xy[0], xy[1], round(top + p["size"][2] / 2, 4)], "grasp": None, "status": "verified",
-            "evidence": {"source": "layout"}, "t": 0.0}
-
-
-#: the whole cell, whatever recipe runs: every part and where the LAYOUT puts it. This is only a HINT, used after a
-#: reset commanded through the supervisor or on a first start; the sensors confirm it before anything trusts it.
-WORLD_PARTS = ["bar", "beam"]
+# The default cell (S1, S2). Kept under their old names; the source of truth is world.py.
+PARKS = W0.parks
+STATIONS = {k: (v["xy"], v["top"], v["sensor"]) for k, v in W0.stations.items()}
+WORLD_PARTS = W0.parts
 
 
 def nominal_world():
-    return [("PART@table_a", part_token("bar", "table_a", "BAR-500x50")),
-            ("PART@stand_1", part_token("beam", "stand_1", "BILLET-1200x80"))]
+    return W0.nominal()
 
 
 def station_target(station, p):
-    xy, top, _ = STATIONS[station]
-    return [xy[0], xy[1], round(top + p["size"][2] / 2, 4)]
+    return W0.target(station, p)
 
 
 @dataclass
@@ -62,6 +42,9 @@ class SkillT:
     steps: Callable = None          # steps(binding_vars, params) -> step list
     update: Callable = None         # update(binding_vars, result, params) -> {var: token fields to set}
     meta: dict = field(default_factory=dict)
+    check: Callable = None          # check(sup, vars, params) -> None | (reason, detail): a guard on live state
+    on_fail: Callable = None        # on_fail(vars, code, detail) -> [(place, token)]: what a failure leaves
+    fail_skel: dict = None          # the same, as place counts, for the offline analysis
 
 
 @dataclass
@@ -78,6 +61,10 @@ class Recipe:
     goal: Callable                  # goal(counts) -> bool, for the offline analysis
     notes: str = ""
     # `initial` holds only arms and zones: parts and station occupancy are the WORLD's, not the recipe's
+    scene: str = "default"          # the simulator scene (world.py) this recipe runs in
+    on_tick: Callable = None        # on_tick(sup): recipe-specific supervision every tick (camera tracking ...)
+    skel_internal: list = field(default_factory=list)   # (name, cons, prod[, inhib]) supervisor-internal, for analysis
+    skel_initial: list = field(default_factory=list)    # extra (place, count) for the analysis (e.g. parts on a belt)
 
 
 def _zone_tok(z, by=None):
@@ -233,10 +220,16 @@ def with_reentry(recipe: Recipe) -> Recipe:
             if not any(a.place == free for a in st.inputs):
                 continue
             inputs = [Arc(g.place, a.var, a.where) if a.place == free else a for a in st.inputs]
-            extra.append(SkillT(st.name + "~reentry", st.arms, st.skill, st.station, inputs, st.grants, st.ok_in,
-                                st.ok_out, st.steps, st.update, {**st.meta, "reentry": True}))
+            extra.append(dataclasses.replace(st, name=st.name + "~reentry", inputs=inputs,       # every hook carries over
+                                             meta={**st.meta, "reentry": True}))
     recipe.skills = recipe.skills + extra
     return recipe
 
 
 REGISTRY = {"s2_handover": lambda: with_reentry(s2_handover()), "s1_beam": lambda: with_reentry(s1_beam())}
+
+
+def _register_scenes():
+    from . import recipes_s3, recipes_s4        # noqa: E402 (they import this module)
+    REGISTRY["s3_sort"] = lambda: with_reentry(recipes_s3.s3_sort())
+    REGISTRY["s4_seal"] = lambda: with_reentry(recipes_s4.s4_seal())

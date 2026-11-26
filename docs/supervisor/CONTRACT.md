@@ -194,12 +194,41 @@ A token that is not `verified` can never be bound by a skill (`PART_UNVERIFIED`)
 A failure is judged 1.5 s after it, when the physics has played out. "Held" in the ground truth means carried (in that
 hand and resting on nothing); "on a station" means lying there, even if loose jaws still touch it.
 
+## 9a. Worlds and recipes per scene
+
+A **World** (`supervisor/world.py`) is what the supervisor knows about a scene before sensing: stations (fixture-top
+or region sensor, one part or many), the named parts it must always account for, the layout hint, parks, and the
+product catalogue (SKU → size, mass, class, grasp geometry). A recipe names its scene; loading a recipe whose scene is
+not the simulator's is refused (`SCENE_MISMATCH`). The custody invariant covers the world's named parts, plus
+"no part id twice" for parts created at run time.
+
+**S3 belt frame.** The camera creates part tokens (`CAMERA_DETECT`); each keeps `pos0` at encoder `s0` and is
+predicted as `pos0 + axis·(s_now − s0)`; later frames re-anchor it (association within 40 mm, same class). Unseen
+for 0.8 s while in view → `stale`; predicted past the belt end → `MISSED` to the catch bin (verified by its sensor).
+Allocation (`ALLOCATE`, by the net): lane → arm, only while the intercept is still feasible, with the target bin from
+the sort rule. Guard on `PICK_BELT`: verified, hand empty (`HANDS_FULL`), predicted in the arm's window
+(`INTERCEPT_INFEASIBLE` past it, `NOT_YET` too far upstream). Interlock: the belt pauses from the cup's descent to
+lift-off (`EVT_BELT_HOLD`) and stops with the cell on any suspend.
+
+**S4 interlock and counting.** `B_DISPENSE` consumes A's arm token as well as B's: while B seals, nothing can move A.
+`A_INDEX` and `A_PLACE_TRAY` claim zone P (B stays out while the tray turns or leaves). Four `SEAM` tokens (one per
+side) must all be `SEAM_DONE` before `A_PLACE_TRAY` is enabled. Process watchdog during a seam: pressure ≥ 3 bar and
+standoff 2–12 mm, else `EVT_PROCESS_PAUSE` / `PROCESS_PAUSE`: the seam returns to `SEAM_TODO` with `resume_from`
+(its progress), A stays holding, B needs recovery; the next `DISPENSE` resumes there. Bead verified ≥ 85 % of the
+path (`BEAD_NOT_VERIFIED`).
+
+New rejection codes: `SCENE_MISMATCH`, `HANDS_FULL`, `INTERCEPT_INFEASIBLE`, `NOT_YET`, `TRACK_LOST`, `ALL_SIDES_DONE`.
+New failure codes: `INTERCEPT_MISSED`, `INTERCEPT_TIMEOUT`, `PROCESS_PAUSE`, `PROCESS_PRESSURE_LOW`,
+`BEAD_NOT_VERIFIED`, `NOZZLE_NOT_OUT`.
+
 ## 10. Recipes in this version
 
 | Recipe | Scenario | Zone |
 |---|---|---|
 | `s2_handover` | bar: table A → (A, suction over the centre of mass) → stand pair 2 → (B, jaws) → table B | `H`: x ±0.55, y −0.95…−0.15 |
 | `s1_beam` | beam: stand pair 1 → both arms, soft follower → stand pair 2 | `S`: x ±0.75, y −0.9…0.9, z < 1.0 |
+| `s3_sort` (scene s3_sort) | camera → belt-frame tokens → lane allocation → suction intercept → class bins | `C`: the belt, x ±0.3, z < 1.2 (shared) |
+| `s4_seal` (scene s4_process) | tray: A picks, presents; B seals 4 edges, A indexes between; A places it out | `P`: B's process volume, x 0.1…0.5 |
 
 Known limits of v0.2: parts are assumed level with yaw 0 in the plan; one suction cup per arm; the zone check samples
 the TCP and wrist, not whole links (the simulator's own planner still refuses link collisions); telemetry is polled

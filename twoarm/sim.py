@@ -31,6 +31,7 @@ import numpy as np
 
 from . import dynamics as D
 from . import robot as R
+from .devices import Devices
 from .reality import Reality
 from . import scene as S
 
@@ -250,7 +251,7 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
 
 
 # ------------------------------------------------------------------ the cell
-class Sim:
+class Sim(Devices):
     def __init__(self, realtime: bool = True, reality: Reality | None = None):
         import mujoco
         self.mj = mujoco
@@ -298,8 +299,9 @@ class Sim:
         self.cup_geom = {m.geom(f"{p}:cup").id: p for p in S.ARMS}
         self.cup_gid = {p: m.geom(f"{p}:cup").id for p in S.ARMS}
         self.cup_con = {p: (int(m.geom_contype[g]), int(m.geom_conaffinity[g])) for p, g in self.cup_gid.items()}
-        self.part_geom = {m.geom(f"part:{k}").id: k for k in S.PARTS}
+        self.part_geom = {g: m.geom(g).name[5:].split(":")[0] for g in range(m.ngeom) if m.geom(g).name.startswith("part:")}
         self.rng = np.random.default_rng(None if reality.seed is None else reality.seed + 7919)
+        self._devices_build()
         self.part_q = {k: m.jnt_qposadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.part_v = {k: m.jnt_dofadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.limit = m.actuator_ctrlrange[self.A, 1].copy()
@@ -316,7 +318,7 @@ class Sim:
             elif n.startswith("fix:"):
                 self.owner.append(("fix", n[4:], 0))
             elif n.startswith("part:"):
-                self.owner.append(("part", n[5:], 0))
+                self.owner.append(("part", n[5:].split(":")[0], 0))      # extra boxes of a part count as the part
             else:
                 p, link = n.split(":")
                 self.owner.append(("arm", p, R.LINKS.index(link)) if link in R.LINKS else
@@ -358,8 +360,9 @@ class Sim:
                           for k, v in S.PARTS.items()}
             self.events = collections.deque(maxlen=200)
             self.event_n = 0
-            self.io_hist = collections.deque(maxlen=400)      # (t, {fixture: present}) for the sensor delay
-            self.io_forced = {}                               # injected: fixture -> stuck value
+            self.io_hist = collections.deque(maxlen=400)      # (t, {sensor: present}) for the sensor delay
+            self.io_forced = {}                               # injected: sensor -> stuck value
+            self._devices_reset()
             self.arm_distance = None
             self.touching = []
             self._read()
@@ -404,7 +407,7 @@ class Sim:
     def _at_rest(self):
         return (all(a.status != "moving" and not a.gripper_busy and not a.pending and self._pneu_settled(a)
                     for a in self.arms.values())
-                and all(p["speed"] < 0.002 for p in self.parts.values()))
+                and all(p["speed"] < 0.002 for p in self.parts.values()) and not self._devices_busy())
 
     def _log(self, arm, event, detail):
         self.event_n += 1
@@ -416,6 +419,7 @@ class Sim:
         q0 = self.q_des.copy()
         q1 = q0.copy()
         self._valves()
+        self._devices_pre()
         for p, a in self.arms.items():
             d.ctrl[self.CA[p]] = S.CUP["travel"] if a.cup_out else 0.0
         for a in self.arms.values():                               # the next command row of each arm
@@ -450,6 +454,7 @@ class Sim:
         self.tick += 1
         self._read()
         self._vacuum()
+        self._devices_post()
         for a in self.arms.values():
             if a.fault:
                 continue
@@ -496,6 +501,8 @@ class Sim:
                     a.cup_out = args
                 elif kind == "vac":
                     a.vac_on = args
+                elif kind == "disp":
+                    self.disp[p]["on"] = args
 
     def _vacuum(self):
         """Line pressure: evacuates toward full vacuum on a sealed cup (less any leak), stays near ambient when the cup
@@ -590,22 +597,28 @@ class Sim:
         return abs(self._vac_target(a)[0] - a.vac_p) < 0.002 and not moving and (blocked or abs(cup - want) < 0.003)
 
     def _presence(self):
-        """A presence sensor on each fixture's top: on when a part's underside lies on it (within PRESENCE_BAND) over
-        the fixture's top face. History kept for the sensor's delay."""
+        """Presence sensors (S.SENSORS): on a fixture's top (a part's underside within PRESENCE_BAND of it, over its
+        top face), or a region (a part's centre inside it). History kept for the sensor's delay."""
         val = {}
-        for name, (cx, cy, sx, sy, h, _) in S.FIXTURES.items():
-            x0, x1, y0, y1 = cx - sx / 2 + 0.005, cx + sx / 2 - 0.005, cy - sy / 2 + 0.005, cy + sy / 2 - 0.005
+        for name, spec in S.SENSORS.items():
             on = False
-            for k, pt in self.parts.items():
-                T, half = pt["T"], pt["size"] / 2
-                corners = np.array([[sx_ * half[0], sy_ * half[1], sz_ * half[2]] for sx_ in (-1, 1) for sy_ in (-1, 1)
-                                    for sz_ in (-1, 1)]) @ T[:3, :3].T + T[:3, 3]
-                bottom = corners[:, 2].min()
-                if not (S.PRESENCE_BAND[0] <= bottom - h <= S.PRESENCE_BAND[1]):
-                    continue
-                if corners[:, 0].max() > x0 and corners[:, 0].min() < x1 and corners[:, 1].max() > y0 and corners[:, 1].min() < y1:
-                    on = True
-                    break
+            if "region" in spec:
+                x0, x1, y0, y1, z0, z1 = spec["region"]
+                on = any(x0 <= p["T"][0, 3] <= x1 and y0 <= p["T"][1, 3] <= y1 and z0 <= p["T"][2, 3] <= z1
+                         for p in self.parts.values())
+            else:
+                cx, cy, sx, sy, h, _ = S.FIXTURES[spec["top"]]
+                x0, x1, y0, y1 = cx - sx / 2 + 0.005, cx + sx / 2 - 0.005, cy - sy / 2 + 0.005, cy + sy / 2 - 0.005
+                for k, pt in self.parts.items():
+                    T, half = pt["T"], pt["size"] / 2
+                    corners = np.array([[sx_ * half[0], sy_ * half[1], sz_ * half[2]] for sx_ in (-1, 1) for sy_ in (-1, 1)
+                                        for sz_ in (-1, 1)]) @ T[:3, :3].T + T[:3, 3]
+                    bottom = corners[:, 2].min()
+                    if not (S.PRESENCE_BAND[0] <= bottom - h <= S.PRESENCE_BAND[1]):
+                        continue
+                    if corners[:, 0].max() > x0 and corners[:, 0].min() < x1 and corners[:, 1].max() > y0 and corners[:, 1].min() < y1:
+                        on = True
+                        break
             val[name] = on
         self.io_hist.append((self.t, val))
 
@@ -616,7 +629,7 @@ class Sim:
             if t <= self.t - self.reality.io_s + 1e-9:
                 val = v
                 break
-        val = dict(val or {k: False for k in S.FIXTURES})
+        val = dict(val or {k: False for k in S.SENSORS})
         val.update(self.io_forced)
         return val
 
@@ -640,10 +653,11 @@ class Sim:
                 out[p] = {"cup_extended": cup > 0.9 * S.CUP["travel"], "cup_retracted": cup < 0.005,
                           "cup_travel_m": round(cup, 4), "vacuum_on": a.vac_on, "pressure_bar": round(a.vac_meas, 3),
                           "valve_pending": len(a.pending)}
-            return {"ok": True, "t": round(self.t, 3), "presence": self.presence(), "vacuum": out,
-                    "injected": {"presence_stuck": dict(self.io_forced),
-                                 "vacuum_leak": {p: a.leak for p, a in self.arms.items() if a.leak}},
-                    "tooling": {"cup": S.CUP, "cup_face_beyond_tcp_m": round(S.CUP_FACE_BEYOND_TCP, 4)}}
+            return self._devices_io({
+                "ok": True, "t": round(self.t, 3), "presence": self.presence(), "vacuum": out,
+                "injected": {"presence_stuck": dict(self.io_forced),
+                             "vacuum_leak": {p: a.leak for p, a in self.arms.items() if a.leak}},
+                "tooling": {"cup": S.CUP, "cup_face_beyond_tcp_m": round(S.CUP_FACE_BEYOND_TCP, 4)}})
 
     def inject(self, kind, **kw):
         """Test hooks: faults that happen in the physics, not in a client."""
@@ -653,16 +667,23 @@ class Sim:
                 a.leak = float(np.clip(kw.get("fraction", 0.6), 0.0, 1.0))
             elif kind == "presence_stuck":
                 name = kw.get("sensor")
-                if name not in S.FIXTURES:
-                    raise SimError(404, "no_such_sensor", f"sensors are {list(S.FIXTURES)}")
+                if name not in S.SENSORS:
+                    raise SimError(404, "no_such_sensor", f"sensors are {list(S.SENSORS)}")
                 self.io_forced[name] = bool(kw.get("value", False))
+            elif kind == "dispense_pressure_drop":
+                if not S.PROCESS:
+                    raise SimError(404, "no_process", f"scene {S.SCENE} has no dispensing process")
+                self.disp[self._arm(kw.get("arm", S.PROCESS["arm"])).name]["supply"] = float(kw.get("to_bar", 1.2))
             elif kind == "clear":
                 self.io_forced.clear()
-                for a in self.arms.values():
+                for p, a in self.arms.items():
                     a.leak = 0.0
+                    if S.PROCESS:
+                        self.disp[p]["supply"] = S.PROCESS["supply_bar"]
             else:
-                raise SimError(400, "bad_inject", 'kind: "vacuum_leak" {arm, fraction}, "presence_stuck" {sensor, value}, "clear"')
-            self._log(None, "inject", {"kind": kind, **{k: v for k, v in kw.items() if k in ("arm", "fraction", "sensor", "value")}})
+                raise SimError(400, "bad_inject", 'kind: "vacuum_leak" {arm, fraction}, "presence_stuck" {sensor, value}, '
+                                                  '"dispense_pressure_drop" {arm, to_bar}, "clear"')
+            self._log(None, "inject", {"kind": kind, **{k: v for k, v in kw.items() if k in ("arm", "fraction", "sensor", "value", "to_bar")}})
             return {"ok": True, "kind": kind}
 
     def _jaws(self, a: Arm):
@@ -1074,9 +1095,12 @@ class Sim:
                 sel = [self._arm(n) for n in names]
                 fault = [a.name for a in sel if a.fault]
                 busy = [a.name for a in sel if a.status == "moving" or a.gripper_busy or a.pending or not self._pneu_settled(a)]
-                loose = [p["name"] for p in self.parts.values() if p["speed"] >= 0.002 and not p["held"]]
+                loose = [p["name"] for p in self.parts.values() if p["speed"] >= 0.002 and not p["held"]
+                         and p["name"] not in self.on_belt]                      # riding a running belt is not loose
                 if fault:
                     raise SimError(409, "fault", f"arm(s) {fault} faulted", faults={n: self.arms[n].fault for n in fault})
+                if self._devices_busy(for_wait=True):
+                    busy.append("process")
                 if not busy and not loose:
                     return {"ok": True, "t": round(self.t, 3)}
             if time.time() > end:

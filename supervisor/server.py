@@ -30,6 +30,7 @@ ENDPOINTS = [
     ("POST", "/sup/suspend", "{reason?}"),
     ("POST", "/sup/resume", "reconcile every stale token from sensors, then AUTO"),
     ("POST", "/sup/operator/confirm", "{part, place} an operator vouches for where a part is"),
+    ("POST", "/sup/conveyor", "{speed?, auto? {period_s, count} | false, feed_one?} the belt (scene s3_sort)"),
     ("POST", "/sup/load", "{recipe} switch workflow over the cell AS IT IS (world carried over, re-verified)"),
     ("POST", "/sup/reset", "{recipe?, seed?, ideal?} reset the cell (through the supervisor) and load a recipe"),
     ("POST", "/sup/inject", "{kind: event_gap|vio_stuck|vio_clear|vio_dropout|bypass_move, ...} fault injection"),
@@ -132,6 +133,9 @@ def make_handler(sup: Supervisor, sim_url: str):
                 if p == "/sup/operator/confirm":
                     r = sup.operator_confirm(b["part"], b["place"])
                     return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/conveyor":                  # the belt and its feeder belong to the cell: through here
+                    body = {k: b[k] for k in ("speed", "auto", "feed_one") if k in b}
+                    return self._json(200, sup.belt_command(body))
                 if p == "/sup/load":
                     r = sup.switch_recipe(b["recipe"])
                     return self._json(200 if r["ok"] else 409, r)
@@ -174,6 +178,9 @@ def inject(sup: Supervisor, sim_url: str, b: dict):
         if sup.adapter.io() is not None:
             sup.adapter.cmd("/api/inject", kind="clear")
         return {"ok": True, "cleared": True}
+    if k == "dispense_pressure_drop":        # the sealant supply drops (in the physics)
+        sup.adapter.cmd("/api/inject", kind="dispense_pressure_drop", arm=b.get("arm", "b"), to_bar=float(b.get("to_bar", 1.0)))
+        return {"ok": True, "injected": k}
     if k == "vacuum_leak":                   # the cup's seal or hose leaks (in the physics)
         sup.adapter.cmd("/api/inject", kind="vacuum_leak", arm=b.get("arm", "a"), fraction=float(b.get("fraction", 0.85)))
         return {"ok": True, "injected": k}
@@ -199,7 +206,7 @@ def main():
     ap.add_argument("--sim", default="http://127.0.0.1:8700")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
-    ap.add_argument("--recipe", default="s2_handover", choices=list(REGISTRY))
+    ap.add_argument("--recipe", default=None, help="default: the one for the simulator's scene")
     a = ap.parse_args()
     sup = Supervisor(a.sim, a.recipe)
     httpd = ThreadingHTTPServer((a.host, a.port), make_handler(sup, a.sim.rstrip("/")))
