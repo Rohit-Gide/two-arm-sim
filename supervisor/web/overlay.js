@@ -1,6 +1,7 @@
 // 3D overlay for the two-arm-sim viewer: zones coloured by who holds their lock, the supervisor's LEDGER of where
 // each part is (a ghost box + label, coloured by verified / stale / unverified, red when the auditor disagrees),
 // each arm's FSM state, and the supervisor mode. Loaded by the viewer as ?overlay=<this url>.
+import { cell } from "./cell.js";
 const SUP = new URL("..", import.meta.url).href.replace(/\/$/, "");
 const OWNER = { "": "#3ecf8e", a: "#4cc2ff", b: "#ff9d4c", ab: "#c08cff" };
 const STATUS = { verified: "#3ecf8e", stale: "#f5b942", unverified: "#ff5a5a" };
@@ -10,7 +11,8 @@ export default function overlay({ THREE, scene, S, onState }) {
   root.name = "supervisor-overlay";
   scene.add(root);
   let sim = null;
-  onState((st) => { sim = st; drawSceneExtras(st); });
+  const dressing = cell({ THREE, root });
+  onState((st) => { sim = st; drawSceneExtras(st); dressing.onSim(st); });
 
   // scene extras the stock viewer does not draw: the tray's handle (S4) and the sealant bead laid on it
   const handle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.08),
@@ -111,6 +113,7 @@ export default function overlay({ THREE, scene, S, onState }) {
   }
 
   function draw(st) {
+    dressing.onSup(st);
     Object.values(cache).forEach((e) => (e.s.visible = false));
     const susp = st.mode !== "AUTO";
     banner.textContent = `SUPERVISOR · ${st.mode}${susp && st.suspend_reason ? " · " + st.suspend_reason.reason : ""} · ${st.recipe.name}`;
