@@ -48,7 +48,10 @@ CUP_FACE_BEYOND_TCP = CUP["z_retracted"] + CUP["half"] + CUP["travel"] - 0.20   
 PRESENCE_BAND = (-0.006, 0.015)
 
 #: fixed things, each a box standing on the floor: name -> (centre x, centre y, size x, size y, height, colour)
+#: (extension) rack_a / rack_b: each arm's tool rack beside its base, three slots along y (twoarm/tools.py)
 FIXTURES = {
+    "rack_a": (-1.75, -0.90, 0.20, 0.80, 0.85, "#4b5563"),
+    "rack_b": (1.75, 0.90, 0.20, 0.80, 0.85, "#4b5563"),
     "table_a": (-1.05, 1.05, 0.90, 0.60, 0.75, "#8a9099"),
     "table_b": (1.05, -1.05, 0.90, 0.60, 0.75, "#8a9099"),
     "stand_1_l": (-0.25, 0.55, 0.12, 0.25, 0.70, "#3f4650"),
@@ -68,6 +71,10 @@ PARTS = {
 
 #: (extension) the active scene and its devices; twoarm.scenes.use(name) switches them. Defaults = the given cell.
 SCENE = "default"
+#: (extension) which tool each arm starts with and what each rack slot holds (twoarm/tools.py; per scene in scenes.py)
+TOOLING = {"fitted": {"a": "jaws", "b": "jaws"},
+           "racks": {"rack_a": dict(slots=["vacuum", None, None], pitch=0.27, dock_dz=0.10),
+                     "rack_b": dict(slots=["vacuum", None, None], pitch=0.27, dock_dz=0.10)}}
 SENSORS = {f: {"top": f} for f in FIXTURES}       # presence sensors: on a fixture's top, or a region (part centre in it)
 CONVEYOR = None
 CAMERA = None

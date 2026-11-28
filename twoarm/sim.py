@@ -32,6 +32,7 @@ import numpy as np
 from . import dynamics as D
 from . import robot as R
 from .devices import Devices
+from .tools import Tooling
 from .reality import Reality
 from . import scene as S
 
@@ -251,7 +252,7 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
 
 
 # ------------------------------------------------------------------ the cell
-class Sim(Devices):
+class Sim(Devices, Tooling):
     def __init__(self, realtime: bool = True, reality: Reality | None = None):
         import mujoco
         self.mj = mujoco
@@ -302,6 +303,7 @@ class Sim(Devices):
         self.part_geom = {g: m.geom(g).name[5:].split(":")[0] for g in range(m.ngeom) if m.geom(g).name.startswith("part:")}
         self.rng = np.random.default_rng(None if reality.seed is None else reality.seed + 7919)
         self._devices_build()
+        self._tooling_build()
         self.part_q = {k: m.jnt_qposadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.part_v = {k: m.jnt_dofadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.limit = m.actuator_ctrlrange[self.A, 1].copy()
@@ -363,6 +365,7 @@ class Sim(Devices):
             self.io_hist = collections.deque(maxlen=400)      # (t, {sensor: present}) for the sensor delay
             self.io_forced = {}                               # injected: sensor -> stuck value
             self._devices_reset()
+            self._tooling_reset()
             self.arm_distance = None
             self.touching = []
             self._read()
@@ -503,6 +506,8 @@ class Sim(Devices):
                     a.vac_on = args
                 elif kind == "disp":
                     self.disp[p]["on"] = args
+                elif kind == "tool":
+                    self._tool_apply(p, *args)
 
     def _vacuum(self):
         """Line pressure: evacuates toward full vacuum on a sealed cup (less any leak), stays near ambient when the cup
@@ -543,7 +548,8 @@ class Sim(Devices):
                     why = f"peeled: {mom:.1f} N.m > {cap * cfg['peel_arm']:.1f} N.m"
                 if why:
                     d.eq_active[self.WELD[(p, a.sucked)]] = 0
-                    m.geom_contype[self.cup_gid[p]], m.geom_conaffinity[self.cup_gid[p]] = self.cup_con[p]
+                    if self.fitted.get(p) in ("vacuum", "dispenser"):     # the slide's contact back, if it is fitted
+                        m.geom_contype[self.cup_gid[p]], m.geom_conaffinity[self.cup_gid[p]] = self.cup_con[p]
                     self._log(p, "suction_lost", {"part": a.sucked, "why": why})     # truth, like grasp/release
                     a.sucked = None
                     a.cup_parts = touching[p]
@@ -639,6 +645,10 @@ class Sim(Devices):
             a = self._arm(arm)
             if action not in ("extend", "retract", "on", "off"):
                 raise SimError(400, "bad_vacuum", 'action must be "extend", "retract", "on" or "off"')
+            if action in ("on", "off"):
+                self._require(arm, "cup")
+            elif not (self.fitted.get(arm) in ("vacuum", "dispenser")):
+                raise SimError(409, "no_slide", f"arm {arm} has no slide tool fitted (tool: {self.fitted.get(arm) or 'none'})")
             kind, val = ("cup", action == "extend") if action in ("extend", "retract") else ("vac", action == "on")
             lag = self._valve(a, kind, val)
             self._log(arm, "vacuum", {"action": action})
@@ -653,11 +663,11 @@ class Sim(Devices):
                 out[p] = {"cup_extended": cup > 0.9 * S.CUP["travel"], "cup_retracted": cup < 0.005,
                           "cup_travel_m": round(cup, 4), "vacuum_on": a.vac_on, "pressure_bar": round(a.vac_meas, 3),
                           "valve_pending": len(a.pending)}
-            return self._devices_io({
+            return self._tooling_io(self._devices_io({
                 "ok": True, "t": round(self.t, 3), "presence": self.presence(), "vacuum": out,
                 "injected": {"presence_stuck": dict(self.io_forced),
                              "vacuum_leak": {p: a.leak for p, a in self.arms.items() if a.leak}},
-                "tooling": {"cup": S.CUP, "cup_face_beyond_tcp_m": round(S.CUP_FACE_BEYOND_TCP, 4)}})
+                "tooling": {"cup": S.CUP, "cup_face_beyond_tcp_m": round(S.CUP_FACE_BEYOND_TCP, 4)}}))
 
     def inject(self, kind, **kw):
         """Test hooks: faults that happen in the physics, not in a client."""
@@ -674,6 +684,8 @@ class Sim(Devices):
                 if not S.PROCESS:
                     raise SimError(404, "no_process", f"scene {S.SCENE} has no dispensing process")
                 self.disp[self._arm(kw.get("arm", S.PROCESS["arm"])).name]["supply"] = float(kw.get("to_bar", 1.2))
+            elif kind == "fit_tool":
+                self.fit_tool(self._arm(kw.get("arm", "a")).name, kw.get("tool"))
             elif kind == "clear":
                 self.io_forced.clear()
                 for p, a in self.arms.items():
@@ -683,7 +695,7 @@ class Sim(Devices):
             else:
                 raise SimError(400, "bad_inject", 'kind: "vacuum_leak" {arm, fraction}, "presence_stuck" {sensor, value}, '
                                                   '"dispense_pressure_drop" {arm, to_bar}, "clear"')
-            self._log(None, "inject", {"kind": kind, **{k: v for k, v in kw.items() if k in ("arm", "fraction", "sensor", "value", "to_bar")}})
+            self._log(None, "inject", {"kind": kind, **{k: v for k, v in kw.items() if k in ("arm", "fraction", "sensor", "value", "to_bar", "tool")}})
             return {"ok": True, "kind": kind}
 
     def _jaws(self, a: Arm):
@@ -970,6 +982,7 @@ class Sim(Devices):
         squeeze with (default the gripper's full force). Takes effect now."""
         with self.lock:
             a = self._arm(arm)
+            self._require(arm, "jaws")
             if action == "open":
                 width = 0.10
             elif action == "close":

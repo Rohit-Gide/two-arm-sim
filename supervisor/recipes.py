@@ -71,9 +71,46 @@ def _zone_tok(z, by=None):
     return {"kind": "zone", "zone": z, **({"by": by} if by else {})}
 
 
+#: which rack slot each tool type lives in (the scenes stock the racks this way)
+TOOL_SLOT = {"vacuum": 0, "jaws": 1, "dispenser": 2}
+
+
+def need(st, arm, cap):
+    """The skill needs capability `cap` ("jaws" | "cup" | "nozzle") on arm's fitted tool: a read arc on TOOL@arm.
+    The net then only enables it with such a tool fitted (the document's robot capability tokens)."""
+    var = f"tool_{arm}"
+    return dataclasses.replace(st, inputs=st.inputs + [Arc(f"TOOL@{arm}", var, {cap: True})],
+                               ok_out=st.ok_out + [Out(f"TOOL@{arm}", var)],
+                               meta={**st.meta, "needs": {**st.meta.get("needs", {}), arm: cap}})
+
+
+def tool_change_check(sup, v, prm):
+    arm = v["arm"]["arm"]
+    s = sup.adapter.sensors()
+    held = [t for p, t in sup.net.find(lambda t: t.get("kind") == "part") if p.startswith("HELD@") and arm in p.split("@")[1]]
+    if held or (s and sup._holding(s, arm)):
+        return "HANDS_FULL", {"arm": arm, "hint": "a tool is changed with an empty hand"}
+    slots = ((sup.adapter.io() or {}).get("tooling") or {}).get("slots", {})
+    home = v["old"]["home"]
+    if slots.get(home):
+        return "RACK_SLOT_FULL", {"slot": home, "holds": slots[home]}
+    return None
+
+
 def _generic_arm_skills():
-    """HOME and MOVE_TO for each arm, in every recipe: they move nothing but the arm, so they only need the arm."""
+    """HOME, MOVE_TO and TOOL_CHANGE for each arm, in every recipe: they need only the arm (and its rack)."""
     out = []
+    for a in ARMS:
+        out.append(SkillT(f"{a.upper()}_TOOL_CHANGE", [a], "TOOL_CHANGE", f"rack_{a}",
+                          inputs=[Arc(f"READY@{a}", "arm"), Arc(f"TOOL@{a}", "old"), Arc(f"RACK@{a}", "new", {"tool": "$tool"})],
+                          ok_out=[Out(f"READY@{a}", "arm"), Out(f"TOOL@{a}", "new"), Out(f"RACK@{a}", "old")],
+                          steps=lambda v, prm, a=a: K.tool_change_steps(a, v["old"], v["new"], prm["_sup"]),
+                          update=lambda v, res, prm, a=a: {"new": {"slot": None, "status": "verified"},
+                                                           "old": {"slot": v["old"]["home"], "status": "verified"}},
+                          check=tool_change_check,
+                          on_fail=lambda v, code, d, a=a: [(f"FAULT@{a}", v["arm"]), (f"TOOL?{a}", {**v["old"], "status": "stale"}),
+                                                           (f"TOOL?{a}", {**v["new"], "status": "stale"})],
+                          fail_skel=[{f"FAULT@{a}": 1, f"TOOL@{a}": 1, f"RACK@{a}": 1}]))
     for a in ARMS:
         out.append(SkillT(f"{a.upper()}_HOME", [a], "HOME", None, inputs=[Arc(f"READY@{a}", "arm")],
                           ok_out=[Out(f"READY@{a}", "arm")], steps=lambda v, prm, a=a: K.home_steps(a)))
@@ -90,15 +127,11 @@ def s2_handover() -> Recipe:
 
     def held(arm, dx, tool="jaws"):
         def upd(v, res, prm):
-            t = prm.get("tool", tool)
+            t = tool
             return {"p": {"grasp": {"arm": arm, "dx": 0.0 if t == "vacuum" else dx, "tool": t}, "status": "verified",
                           "grip_force": prm.get("force", 500.0), "evidence": res["evidence"]}}
         return upd
 
-    def a_pick(v, prm):        # S2 as in the architecture document: arm A picks by SUCTION (jaws if asked)
-        if prm.get("tool", "vacuum") == "vacuum":
-            return K.vac_pick_steps("a", v["p"], PARKS["a"])
-        return K.pick_steps("a", v["p"], -0.15, PARKS["a"], prm.get("force", 500.0))
 
     def a_place(v, prm):
         if (v["p"].get("grasp") or {}).get("tool") == "vacuum":
@@ -110,11 +143,19 @@ def s2_handover() -> Recipe:
                                           "pos": station_target(station, v["p"])}}
 
     skills = [
-        SkillT("A_PICK", ["a"], "PICK", "table_a",
-               inputs=[Arc("READY@a", "arm"), Arc("PART@table_a", "p", {"part": "$part"})],
-               ok_out=[Out("READY@a", "arm"), Out("HELD@a", "p"),
-                       Out("FREE@table_a", token={"kind": "station", "station": "table_a"})],
-               steps=a_pick, update=held("a", -0.15, "vacuum")),
+        # S2 as in the architecture document: arm A picks by SUCTION with the vacuum tool fitted, by jaws otherwise
+        need(SkillT("A_PICK", ["a"], "PICK", "table_a",
+                    inputs=[Arc("READY@a", "arm"), Arc("PART@table_a", "p", {"part": "$part"})],
+                    ok_out=[Out("READY@a", "arm"), Out("HELD@a", "p"),
+                            Out("FREE@table_a", token={"kind": "station", "station": "table_a"})],
+                    steps=lambda v, prm: K.vac_pick_steps("a", v["p"], PARKS["a"]), update=held("a", 0.0, "vacuum"),
+                    meta={"tool": "vacuum"}), "a", "cup"),
+        need(SkillT("A_PICK_JAWS", ["a"], "PICK", "table_a",
+                    inputs=[Arc("READY@a", "arm"), Arc("PART@table_a", "p", {"part": "$part"})],
+                    ok_out=[Out("READY@a", "arm"), Out("HELD@a", "p"),
+                            Out("FREE@table_a", token={"kind": "station", "station": "table_a"})],
+                    steps=lambda v, prm: K.pick_steps("a", v["p"], -0.15, PARKS["a"], prm.get("force", 500.0)),
+                    update=held("a", -0.15, "jaws"), meta={"tool": "jaws"}), "a", "jaws"),
         SkillT("A_PLACE", ["a"], "PLACE", "stand_2",
                inputs=[Arc("READY@a", "arm"), Arc("HELD@a", "p", {"part": "$part"}), Arc(f"ZONE_{Z}:free", "z"),
                        Arc("FREE@stand_2", "st")],
@@ -122,14 +163,14 @@ def s2_handover() -> Recipe:
                ok_in=[Arc(f"ZONE_{Z}:a", "lock")],
                ok_out=[Out("READY@a", "arm"), Out("PART@stand_2", "p"), Out(f"ZONE_{Z}:free", token=_zone_tok(Z))],
                steps=a_place, update=placed("stand_2")),
-        SkillT("B_PICK", ["b"], "PICK", "stand_2",
+        need(SkillT("B_PICK", ["b"], "PICK", "stand_2",
                inputs=[Arc("READY@b", "arm"), Arc("PART@stand_2", "p", {"part": "$part"}), Arc(f"ZONE_{Z}:free", "z")],
                grants=[Out(f"ZONE_{Z}:b", token=_zone_tok(Z, "b"))],
                ok_in=[Arc(f"ZONE_{Z}:b", "lock")],
                ok_out=[Out("READY@b", "arm"), Out("HELD@b", "p"), Out(f"ZONE_{Z}:free", token=_zone_tok(Z)),
                        Out("FREE@stand_2", token={"kind": "station", "station": "stand_2"})],
                steps=lambda v, prm: K.pick_steps("b", v["p"], 0.15, PARKS["b"], prm.get("force", 500.0)),
-               update=held("b", 0.15)),
+               update=held("b", 0.15)), "b", "jaws"),
         SkillT("B_PLACE", ["b"], "PLACE", "table_b",
                inputs=[Arc("READY@b", "arm"), Arc("HELD@b", "p", {"part": "$part"}), Arc("FREE@table_b", "st")],
                ok_out=[Out("READY@b", "arm"), Out("PART@table_b", "p")],
@@ -168,7 +209,7 @@ def s1_beam() -> Recipe:
     zones = {Z: {"x": [-0.75, 0.75], "y": [-0.9, 0.9], "z": [0.0, 1.0]}}
     both = ["a", "b"]
     skills = [
-        SkillT("SYNC_GRASP", both, "SYNC_GRASP", "stand_1",
+        need(need(SkillT("SYNC_GRASP", both, "SYNC_GRASP", "stand_1",
                inputs=[Arc("READY@a", "arm_a"), Arc("READY@b", "arm_b"), Arc("PART@stand_1", "p", {"part": "$part"}),
                        Arc(f"ZONE_{Z}:free", "z")],
                grants=[Out(f"ZONE_{Z}:ab", token=_zone_tok(Z, "ab"))],
@@ -176,21 +217,23 @@ def s1_beam() -> Recipe:
                        Out("FREE@stand_1", token={"kind": "station", "station": "stand_1"})],
                steps=lambda v, prm: K.sync_grasp_steps(v["p"], force=prm.get("force", 500.0)),
                update=lambda v, res, prm: {"p": {"grasp": {"arm": "ab"}, "status": "verified",
-                                                  "grip_force": prm.get("force", 500.0), "evidence": res["evidence"]}}),
-        SkillT("SYNC_CARRY", both, "SYNC_CARRY", "stand_2",
+                                                  "grip_force": prm.get("force", 500.0), "evidence": res["evidence"]}}), "a", "jaws"), "b", "jaws"),
+        need(need(SkillT("SYNC_CARRY", both, "SYNC_CARRY", "stand_2",
                inputs=[Arc("READY@a", "arm_a"), Arc("READY@b", "arm_b"), Arc("HELD@ab", "p", {"part": "$part"}),
                        Arc("FREE@stand_2", "st")],
                ok_out=[Out("READY@a", "arm_a"), Out("READY@b", "arm_b"), Out("HELD@ab@stand_2", "p")],
                steps=lambda v, prm: K.sync_carry_steps(v["p"], route(prm.get("turn_deg", 25)), prm.get("follower_soft", True),
                                                        "stand_2"),
                update=lambda v, res, prm: {"p": {"pos": station_target("stand_2", v["p"]), "evidence": res["evidence"]}}),
-        SkillT("SYNC_RELEASE", both, "SYNC_RELEASE", "stand_2",
+             "a", "jaws"), "b", "jaws"),
+        need(need(SkillT("SYNC_RELEASE", both, "SYNC_RELEASE", "stand_2",
                inputs=[Arc("READY@a", "arm_a"), Arc("READY@b", "arm_b"), Arc("HELD@ab@stand_2", "p", {"part": "$part"})],
                ok_in=[Arc(f"ZONE_{Z}:ab", "lock")],
                ok_out=[Out("READY@a", "arm_a"), Out("READY@b", "arm_b"), Out("PART@stand_2", "p"),
                        Out(f"ZONE_{Z}:free", token=_zone_tok(Z))],
                steps=lambda v, prm: K.sync_release_steps(v["p"], "stand_2", PARKS),
                update=lambda v, res, prm: {"p": {"grasp": None, "status": "verified", "evidence": res["evidence"]}}),
+             "a", "jaws"), "b", "jaws"),
     ] + _generic_arm_skills()
     initial = [("READY@a", {"kind": "arm", "arm": "a"}), ("READY@b", {"kind": "arm", "arm": "b"}),
                (f"ZONE_{Z}:free", _zone_tok(Z))]

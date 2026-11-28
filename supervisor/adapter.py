@@ -20,9 +20,9 @@ SENSOR_ARM_KEYS = ("status", "fault", "warnings", "joints", "joints_deg", "joint
                    "load_kg", "payload_kg", "payload_declared_kg", "soft_float", "queued_moves", "queued_s", "last_done_id",
                    "motor_load", "following_error_deg")
 CONTROLLER_EVENTS = {"move_start", "move_done", "gripper", "payload", "soft_float", "stop", "fault", "fault_reset",
-                     "reset", "vacuum", "inject", "conveyor", "dispense"}
+                     "reset", "vacuum", "inject", "conveyor", "dispense", "tool"}
 #: events that a command of ours is expected to cause, per (arm, event)
-COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset", "vacuum", "inject", "conveyor", "dispense"}
+COUNTED = {"gripper", "payload", "soft_float", "stop", "fault_reset", "reset", "vacuum", "inject", "conveyor", "dispense", "tool"}
 
 
 class SimRefused(Exception):
@@ -80,7 +80,7 @@ class SimAdapter:
         verb = parts[-1]
         with self.lock:
             self.inflight += 1
-            if verb in ("gripper", "payload", "soft_float", "stop", "vacuum", "dispense") and arm:
+            if verb in ("gripper", "payload", "soft_float", "stop", "vacuum", "dispense", "tool") and arm:
                 self.expected[(arm, verb)] += 1
             elif verb in ("inject", "conveyor"):
                 self.expected[(None, verb)] += 1
@@ -95,7 +95,7 @@ class SimAdapter:
             out = self._req("POST", path, body)
         except SimRefused:
             with self.lock:                                     # refused: nothing happened, nothing to expect
-                if verb in ("gripper", "payload", "soft_float", "vacuum", "dispense") and arm:
+                if verb in ("gripper", "payload", "soft_float", "vacuum", "dispense", "tool") and arm:
                     self.expected[(arm, verb)] -= 1
                 elif verb in ("inject", "conveyor"):
                     self.expected[(None, verb)] -= 1
@@ -250,6 +250,8 @@ class SimAdapter:
             io = self._io
             if io and io.get("dispense"):
                 v["process"] = io["dispense"].get(p)
+            if io and (io.get("tooling") or {}).get("fitted") is not None:
+                v["tool"] = io["tooling"]["fitted"].get(p)       # the tool-ID sensor
             if io:
                 vac = io["vacuum"][p]
                 v["vacuum"] = {"on": vac["vacuum_on"], "pressure_bar": vac["pressure_bar"],

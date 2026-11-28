@@ -17,7 +17,7 @@ import copy
 
 from . import scene as S
 
-DEFAULT = dict(fixtures=copy.deepcopy(S.FIXTURES), parts=copy.deepcopy(S.PARTS))
+DEFAULT = dict(fixtures=copy.deepcopy(S.FIXTURES), parts=copy.deepcopy(S.PARTS), tooling=copy.deepcopy(S.TOOLING))
 
 #: S3 product classes: what the camera reports and what the sort rule keys on
 CLASSES = {
@@ -37,8 +37,18 @@ def _bin_walls(name, cx, cy):
             f"{name}_e": (cx + s / 2 - t / 2, cy, t, s - 2 * t, h, c), f"{name}_w": (cx - s / 2 + t / 2, cy, t, s - 2 * t, h, c)}
 
 
+def _racks():
+    return {k: v for k, v in DEFAULT["fixtures"].items() if k.startswith("rack_")}
+
+
+def _tooling(a, b, slots_a, slots_b):
+    return {"fitted": {"a": a, "b": b},
+            "racks": {"rack_a": dict(slots=slots_a, pitch=0.27, dock_dz=0.10),
+                      "rack_b": dict(slots=slots_b, pitch=0.27, dock_dz=0.10)}}
+
+
 def _s3():
-    fixtures = {"table_belt": (0.0, 0.0, 0.44, 2.6, BELT_TOP, "#3a3f46")}
+    fixtures = {"table_belt": (0.0, 0.0, 0.44, 2.6, BELT_TOP, "#3a3f46"), **_racks()}
     for name, (cx, cy) in BINS.items():
         fixtures.update(_bin_walls(name, cx, cy))
     parts = {}
@@ -55,22 +65,26 @@ def _s3():
                     clear_m=0.18)                                                # feeder waits for this much free belt
     camera = dict(fov=[-0.22, 0.22, -1.3, 1.3, BELT_TOP - 0.01, BELT_TOP + 0.2], period_s=0.1, latency_s=0.12,
                   pos_sigma_m=0.002, yaw_sigma_deg=1.0, miss_p=0.03)
-    return dict(fixtures=fixtures, parts=parts, sensors=sensors, conveyor=conveyor, camera=camera, process=None)
+    return dict(fixtures=fixtures, parts=parts, sensors=sensors, conveyor=conveyor, camera=camera, process=None,
+                tooling=_tooling("vacuum", "vacuum", [None, "jaws", None], [None, "jaws", None]))
 
 
 def _s4():
     # infeed table A as in the default cell; the outfeed mirrors it on A's side (A holds, so A also unloads)
-    fixtures = {"table_a": DEFAULT["fixtures"]["table_a"], "table_out": (-1.05, -1.05, 0.90, 0.60, 0.75, "#8a9099")}
+    fixtures = {"table_a": DEFAULT["fixtures"]["table_a"], "table_out": (-1.05, -1.05, 0.90, 0.60, 0.75, "#8a9099"),
+                **_racks()}
     # square: every edge is 0.20 m from the handle, so arm B reaches each one clear of arm A's forearm
     parts = {"tray": dict(size=(0.40, 0.40, 0.03), mass=11.2, pos=(-1.0, 1.0, 0.765), yaw=0.0, color="#94a3b8",
                           extra=[dict(name="handle", size=(0.05, 0.05, 0.08), pos=(0.0, 0.0, 0.055), mass=0.8)])}
     process = dict(arm="b", part="tray", supply_bar=4.0, min_bar=3.0, tau_s=0.15, standoff=(0.002, 0.012),
                    bead_step_m=0.003)
-    return dict(fixtures=fixtures, parts=parts, sensors=None, conveyor=None, camera=None, process=process)
+    return dict(fixtures=fixtures, parts=parts, sensors=None, conveyor=None, camera=None, process=process,
+                tooling=_tooling("jaws", "dispenser", ["vacuum", None, None], [None, "jaws", None]))
 
 
 SCENES = {"default": lambda: dict(fixtures=copy.deepcopy(DEFAULT["fixtures"]), parts=copy.deepcopy(DEFAULT["parts"]),
-                                  sensors=None, conveyor=None, camera=None, process=None),
+                                  sensors=None, conveyor=None, camera=None, process=None,
+                                  tooling=copy.deepcopy(DEFAULT["tooling"])),
           "s3_sort": _s3, "s4_process": _s4}
 
 
@@ -87,4 +101,5 @@ def use(name: str):
     S.SCENE = name
     S.SENSORS = d["sensors"] or {f: {"top": f} for f in S.FIXTURES}
     S.CONVEYOR, S.CAMERA, S.PROCESS = d["conveyor"], d["camera"], d["process"]
+    S.TOOLING = d["tooling"]
     return name

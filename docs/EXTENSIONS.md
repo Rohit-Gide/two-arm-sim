@@ -9,6 +9,7 @@ on it (S1, S2, and the S3/S4 scenes derived from it) has them. Nothing existing 
 - the new error sources live in `reality.py` like the existing ones: `--ideal` (and `Reality.ideal()`, the default for
   `Sim()` in tests) has none of them, so an ideal world behaves exactly as before. The 22 original tests pass
   unchanged; `tests/test_ext.py` adds 7.
+- simulation refinement means i wanted the UI's robot simulation to look like real world(accurate solid models or shapes only, not distorted shapes like we have now, while not disturbing the existing physics or setup)
 
 ## What was added to the cell
 
@@ -66,6 +67,34 @@ the cup slide and the vacuum to settle.
   stopped on a part, so opening after a grip has a dead time of up to ~0.3 s. Clients must wait for the jaws to move
   (the supervisor does), or this could be changed upstream.
 
+## Tools and the tool change (step 2, option a)
+
+Each arm carries a tool-changer master on its flange; one TOOL is fitted to it (`twoarm/tools.py`):
+
+| tool | has | used in |
+|---|---|---|
+| `jaws` | pneumatic parallel jaws (the given simulator's original gripper) | default scene (both arms), S2 arm B, S4 arm A |
+| `vacuum` | suction cup on a pneumatic slide, no jaws | S2 arm A (after a tool change), S3 both arms |
+| `dispenser` | sealant nozzle on the slide, no jaws | S4 arm B |
+
+Only the fitted tool collides, holds and is drawn; a command it cannot do is refused (`409 no_jaws`, `no_cup`,
+`no_slide`, `no_nozzle`). Each arm has a rack beside its base (`rack_a`, `rack_b`, three slots). A tool is released
+into an empty slot or locked from a full one only with the arm at rest over the slot (tcp within 15 mm, tool down),
+hand empty, through the arm's valve: `POST /api/arm/{a|b}/tool {action "release"|"lock", slot "rack_a/1"}`, event
+`tool`. Sensors in `GET /api/io` → `tooling`: `fitted` (a tool-ID reading), `slots` (slot presence), `docks` (dock
+poses). Test hook: `POST /api/inject {kind "fit_tool", arm, tool}` (an operator's manual change). Approximation: every
+tool's geometry exists on every arm and is switched in or out at the lock; tools are not separate carried bodies
+(option (b), a physical changer, is for later).
+
+## Viewer (dhawan/testing)
+
+The simulator's own viewer draws the world as the physics has it, so the plain viewer and the supervisor page show
+the same cell: the fitted tool (jaws only when fitted; cup or nozzle on its slide, cup rim by vacuum state, nozzle
+tip when dispensing), spare tools in their rack slots, composite parts' extra boxes (the tray's handle), the sealant
+bead, R-30iB-style controller cabinets with teach pendants, a guard fence and a stack light (`viewer/cell.js`). The
+stack light shows the simulator (red on an arm fault) unless a supervisor drives it through the overlay hook, which
+now also passes `cell` to the overlay. Supervisor information (zones, ledger, FSM labels) stays in its overlay.
+
 ## Derived scenes (steps 3b and 3c): `--scene s3_sort | s4_process`
 
 Each derived scene keeps the default cell's arms, grippers, suction cups, sensors and error model, and swaps only
@@ -97,7 +126,7 @@ what stands in the cell (`twoarm/scenes.py`). `--scene default` (the default) is
 `POST /api/inject {kind "dispense_pressure_drop", arm, to_bar}`; event `dispense`.
 
 Tests: `tests/test_scenes.py` (default scene unchanged; belt transport by friction and camera latency; tray held,
-bead laid, no bead without pressure). 32 tests in all.
+bead laid, no bead without pressure) and `tests/test_ext.py` (incl. a tool change at the rack). 33 tests in all.
 
 ## Open questions for upstream
 

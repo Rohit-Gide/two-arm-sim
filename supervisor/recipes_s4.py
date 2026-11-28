@@ -25,7 +25,6 @@ def tray_pick_steps(p):
     return [
         ("phase", F.APPROACH),
         ("grip", "a", "open", None),
-        ("vacuum", "a", "retract"),
         ("pose", "a", [g[0], g[1], g[2] + 0.30], 0.0, 0.5),
         ("line", "a", g, 0.0, 0.15),
         ("phase", F.ACTION),
@@ -101,25 +100,25 @@ def check_index(sup, v, prm):
 
 
 def s4_seal():
-    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok
+    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
     Z = "P"
     zones = {Z: {"x": [0.1, 0.5], "y": [-0.4, 0.4], "z": [0.9, 1.35]}}
     seam_tok = lambda k: {"kind": "seam", "part": "tray", "side": k, "resume_from": 0.0}
     skills = [
-        SkillT("A_PICK_TRAY", ["a"], "PICK", "table_a",
+        need(SkillT("A_PICK_TRAY", ["a"], "PICK", "table_a",
                inputs=[Arc("READY@a", "arm"), Arc("PART@table_a", "p", {"part": "$part"})],
                ok_out=[Out("READY@a", "arm"), Out("HELD@a", "p"),
                        Out("FREE@table_a", token={"kind": "station", "station": "table_a"})],
                steps=lambda v, prm: tray_pick_steps(v["p"]),
                update=lambda v, res, prm: {"p": {"grasp": {"arm": "a", "dx": 0.0, "tool": "jaws"}, "status": "verified",
-                                                 "grip_force": 500.0, "evidence": res["evidence"]}}),
+                                                 "grip_force": 500.0, "evidence": res["evidence"]}}), "a", "jaws"),
         SkillT("A_PRESENT", ["a"], "PRESENT", None,
                inputs=[Arc("READY@a", "arm"), Arc("HELD@a", "p", {"part": "$part"})],
                ok_out=[Out("READY@a", "arm"), Out("PRESENTED", "p")],
                steps=lambda v, prm: present_steps(v["p"]),
                update=lambda v, res, prm: {"p": {"side": 0, "pos": [W.extra["present"][0], W.extra["present"][1],
                                                                      W.extra["present"][2] - 0.055]}}),
-        SkillT("B_DISPENSE", ["b"], "DISPENSE", None,
+        need(SkillT("B_DISPENSE", ["b"], "DISPENSE", None,
                inputs=[Arc("READY@b", "arm"), Arc("READY@a", "arm_a"), Arc("PRESENTED", "p", {"part": "$part", "side": "$side"}),
                        Arc("SEAM_TODO", "s", {"side": "$side"}), Arc(f"ZONE_{Z}:free", "z")],
                grants=[Out(f"ZONE_{Z}:b", token=_zone_tok(Z, "b"))],
@@ -129,7 +128,7 @@ def s4_seal():
                steps=lambda v, prm: dispense_steps(v["p"], v["s"]),
                update=lambda v, res, prm: {"s": {"done": True, "bead": res["evidence"].get("seam")}},
                on_fail=dispense_fail,
-               fail_skel=[{"READY@a": 1, "FAULT@b": 1, "PRESENTED": 1, "SEAM_TODO": 1}]),
+               fail_skel=[{"READY@a": 1, "FAULT@b": 1, "PRESENTED": 1, "SEAM_TODO": 1}]), "b", "nozzle"),
         SkillT("A_INDEX", ["a"], "INDEX", None,
                inputs=[Arc("READY@a", "arm"), Arc("PRESENTED", "p", {"part": "$part", "side": "$side"}),
                        Arc("SEAM_DONE", "s", {"side": "$side"}), Arc(f"ZONE_{Z}:free", "z")],

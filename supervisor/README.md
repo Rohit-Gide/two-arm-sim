@@ -45,7 +45,8 @@ python -m supervisor.server       # in each case
 | `adapter.py` | the only code that talks to the sim: sensor view vs ground truth, bypass and event-gap detection; virtual presence sensors |
 | `kin.py` | nominal kinematics for the shield's reach and zone dry-run |
 | `skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
-| `world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue |
+| `world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue | when GIDE is launched we connect object registry, real world zones we would define like, this is for depiction purpose.
+below recipes mean that petrinets variations, recovery, fault detection, for defined scenerios like S1-S4(depicting real use cases)
 | `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes; re-entry variants; the registry |
 | `recipes_s3.py` | S3: camera tracking in the belt frame, allocation, intercept guard, missed parts, S3 auditor |
 | `recipes_s4.py` | S4: tray pick/present/index/place, seam tokens, dispense with pause and resume |
@@ -83,6 +84,15 @@ waits are driven by real jaw motion (valve lag, jaw dead time); the auditor judg
 
 Timing, measured: firing or refusing a transition costs ~0.02–0.1 ms; a full shield decision with the kinematic
 dry-run is 2–90 ms (Python). End-to-end reaction is bounded by HTTP polling (state and I/O at 30 Hz).
+
+## Tools (step 2) and the viewer (step 4)
+
+Every scene starts with its own tools fitted (default: jaws/jaws; S3: vacuum/vacuum; S4: jaws/dispenser) and a rack
+per arm. S2 now runs as the architecture document has it: a suction pick is refused (`TOOL_NOT_FITTED`), arm A changes
+to the vacuum tool at its rack, then the hand-over runs. With discrete tools S3 sorted 8 of 8 in its nominal run (no
+jaws to clip a neighbouring part). Offline proofs with tools as tokens: S2 1,077 states, S1 316, S3 2,260, S4 1,088.
+The plain simulator viewer and the supervisor page show the same world (fitted tools, racks, cabinets, fence, stack
+light, tray handle, bead); the supervisor page adds only its own information.
 
 ## Results for S3 and S4 (steps 3b/3c, seed-1 world with valve lag, noise, camera latency, real time)
 

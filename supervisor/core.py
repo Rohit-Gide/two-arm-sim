@@ -130,6 +130,40 @@ class Supervisor:
                 self.vio.sample()
                 time.sleep(self.vio.delay_s / 4 + 0.01)
             self._reconcile_locked(why)
+            self._tools_from_sensors(why)
+
+    # ------------------------------------------------------------------ tools (capability tokens)
+    def _tool_token(self, arm, tool, slot=None):
+        from .recipes import TOOL_SLOT
+        from twoarm.tools import TOOLS
+        caps = TOOLS[tool]
+        return {"kind": "tool", "id": f"{arm}.{tool}", "tool": tool, "arm": arm, "jaws": caps["jaws"], "cup": caps["cup"],
+                "nozzle": caps["nozzle"], "home": f"rack_{arm}/{TOOL_SLOT[tool]}", "slot": slot, "status": "verified"}
+
+    def _tools_from_sensors(self, why):
+        """Tool tokens = what the tool-ID sensor says is fitted and what the rack slots sense. Tools are cell
+        equipment with ID chips: the sensors are authoritative, so the ledger is rebuilt from them."""
+        tooling = (self.adapter.io() or {}).get("tooling") or {}
+        if "fitted" not in tooling:
+            return
+        busy = {a for r in self.runs.values() for a in r.arms}
+        old = [(p, t) for p, toks in self.net.places.items() if not p.startswith("RUN:") for t in toks
+               if t.get("kind") == "tool" and t.get("arm") not in busy]
+        new = []
+        for arm, tool in tooling["fitted"].items():
+            if arm not in busy and tool:
+                new.append((f"TOOL@{arm}", self._tool_token(arm, tool)))
+        for slot, tool in tooling["slots"].items():
+            arm = slot.split("/")[0].split("_")[1]
+            if arm not in busy and tool:
+                new.append((f"RACK@{arm}", self._tool_token(arm, tool, slot)))
+        key = lambda pt: (pt[0], pt[1]["id"], pt[1].get("slot"))
+        if sorted(map(key, old)) == sorted(map(key, new)):
+            return
+        for p, _ in new:
+            self.net.add_place(p)
+        self.net.apply("TOOLS_SENSED", old, new, t_now=self.now(), note=why)
+        self.emit("EVT_TOOLS_SENSED", why=why, fitted=tooling["fitted"])
 
     def switch_recipe(self, name):
         """Load another workflow over the cell AS IT IS: the world (parts, occupancy) carries over and is re-verified."""
@@ -205,6 +239,12 @@ class Supervisor:
             dup = {i for i in ids if ids.count(i) > 1}
             return f"part ids in the ledger twice: {sorted(dup)}" if dup else None
         net.add_invariant("custody[unique ids]", unique)
+
+        def tools_unique(m):
+            ids = [t.get("id") for _, t in net.find(lambda t: t.get("kind") == "tool")]
+            dup = {i for i in ids if ids.count(i) > 1}
+            return f"tools in the ledger twice: {sorted(dup)}" if dup else None
+        net.add_invariant("tools[unique]", tools_unique)
 
     # ================================================================== events
     def emit(self, kind, **detail):
@@ -307,6 +347,11 @@ class Supervisor:
             return {"ok": False, "reason": "NO_TRANSITION",
                     "detail": {"skill": skill, "arms": arms, "station": station,
                                "recipe_has": [[st.arms, st.station] for st in self.recipe.skills if st.skill == skill]}}
+        want_tool = prop.get("tool") or (params.get("tool") if skill != "TOOL_CHANGE" else None)
+        if want_tool and any(st.meta.get("tool") for st in cands):      # "a suction pick", "a jaw pick"
+            cands = [st for st in cands if st.meta.get("tool") == want_tool] or cands[:0]
+            if not cands:
+                return {"ok": False, "reason": "NO_TRANSITION", "detail": {"skill": skill, "tool": want_tool}}
         if skill == "MOVE_TO" and not (isinstance(params.get("pos"), list) and len(params["pos"]) == 3):
             return {"ok": False, "reason": "BAD_PROPOSAL", "detail": "MOVE_TO needs params.pos [x, y, z]"}
         busy = {a: self.fsm[a].state for a in arms if self.fsm[a].state != F.IDLE}
@@ -328,6 +373,11 @@ class Supervisor:
                 self.fsm[a].skill = skill
             self.emit("EVT_WAIT_PERMIT", arms=arms, skill=skill, missing=missing)
             return {"ok": True, "queued": True, "wait": entry["id"], "missing": missing}
+        if all(any(p.startswith("TOOL@") for p in m.get("missing", [])) for m in missing.values()):
+            fitted = {a: (self.adapter.sensors() or {"arms": {}})["arms"].get(a, {}).get("tool") for a in arms}
+            return {"ok": False, "reason": "TOOL_NOT_FITTED",
+                    "detail": {"needs": [st.meta.get("needs") for st in cands], "fitted": fitted,
+                               "hint": "TOOL_CHANGE to a tool with that capability"}}
         return {"ok": False, "reason": "NOT_ENABLED", "detail": missing}
 
     def _start(self, st, b, arms, params, prop):
@@ -473,6 +523,10 @@ class Supervisor:
                         elif _is_part(v):
                             produce.append((UNVERIFIED, {**v, "status": "stale", "last_place": self._input_place(run.st, v),
                                                          "evidence": {"failed": code, **(detail if isinstance(detail, dict) else {})}}))
+                given = {id(t) for _, t in produce} | {t.get("id") for _, t in produce if t.get("kind") == "tool"}
+                for v in tok["vars"].values():              # a tool a failed skill only READ stays where it was
+                    if v.get("kind") == "tool" and v.get("id") not in given:
+                        produce.append((f"TOOL@{v['arm']}", v))
                 for place, _ in produce:
                     self.net.add_place(place)
                 bad = self.net.apply(run.st.name + ":fail", [(f"RUN:{run.st.name}", tok)], produce, t_now=self.now(),
@@ -569,7 +623,7 @@ class Supervisor:
         s = ad.sensors()
         for a in arms:                                    # a cup without a real vacuum lets go first; wait for the drop
             v = s["arms"][a].get("vacuum") or {}
-            if v.get("on") and not self._sucking(s, a):
+            if v.get("on") and not self._sucking(s, a) and s["arms"][a].get("tool") == "vacuum":
                 ad.cmd(f"/api/arm/{a}/vacuum", action="off")
         time.sleep(0.8)
         s = ad.sensors()
@@ -598,8 +652,10 @@ class Supervisor:
             s = self._settle_and_reset(arms)
             free = [a for a in arms if not self._holding(s, a)]
             for a in free:
-                ad.cmd(f"/api/arm/{a}/gripper", action="open")
-                if (s["arms"][a].get("vacuum") or {}).get("on"):
+                tool = s["arms"][a].get("tool", "jaws")
+                if tool == "jaws":
+                    ad.cmd(f"/api/arm/{a}/gripper", action="open")
+                if tool == "vacuum" and (s["arms"][a].get("vacuum") or {}).get("on"):
                     ad.cmd(f"/api/arm/{a}/vacuum", action="off")
                 ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
                 if s["arms"][a].get("soft_float"):
@@ -644,6 +700,7 @@ class Supervisor:
                                                t_now=self.now())
                                 self.emit("EVT_ZONE_EXITED", arm=tok.get("by"), zone=tok["zone"], why="recovery")
                 self._reconcile_locked("recovery", s)
+                self._tools_from_sensors("recovery")
                 for a in arms:
                     self.fsm[a].to(F.IDLE, self.now(), "recovered")
                 self.metrics["recoveries"] += 1
@@ -860,6 +917,7 @@ class Supervisor:
                                            [(f"ZONE_{tok['zone']}:free", {"kind": "zone", "zone": tok["zone"]})],
                                            t_now=self.now())
             changed = self._reconcile_locked("resume")
+            self._tools_from_sensors("resume")
             for a in ARMS:
                 if self.net.places.get(f"FAULT@{a}"):
                     self.fsm[a].force(F.FAULT, self.now(), "resume: arm needs recovery")
@@ -944,6 +1002,14 @@ class Supervisor:
         for k in list(self._disagree):
             if k not in found:
                 self._disagree.pop(k)
+        tooling = (self.adapter.io() or {}).get("tooling") or {}
+        if "fitted" in tooling:
+            for a in ARMS:
+                if a in busy_arms:
+                    continue
+                led = [t["tool"] for t in self.net.places.get(f"TOOL@{a}", [])]
+                if led != ([tooling["fitted"][a]] if tooling["fitted"].get(a) else []):
+                    found[("tool", a)] = {"arm": a, "ledger": led, "sensor": tooling["fitted"].get(a)}
         acted = False
         for k, d in found.items():
             t0 = self._disagree.setdefault(k, now)
@@ -951,6 +1017,9 @@ class Supervisor:
                 continue
             self._disagree.pop(k)
             self.emit("EVT_SENSOR_DISAGREES", **d)
+            if k[0] == "tool":
+                self._tools_from_sensors("tool sensor disagreed with the ledger")
+                continue
             if k[0] == "station":
                 for tok in list(self.net.places.get(f"PART@{k[1]}", [])):
                     tok["status"] = "stale"
@@ -1099,6 +1168,8 @@ class Supervisor:
                 "places": {p: [_slim(t) for t in v] for p, v in net.places.items()},
                 "world": [{"place": p, "part": t["part"], "status": t.get("status"), "unknown": bool(t.get("unknown"))}
                           for p, t in net.find(_is_part)],
+                "tools": [{"place": p, "id": t["id"], "tool": t["tool"], "slot": t.get("slot")}
+                          for p, t in net.find(lambda t: t.get("kind") == "tool")],
                 "transitions": trans,
                 "fsm": {a: f.view() for a, f in self.fsm.items()},
                 "runs": [{"id": r.id, "transition": r.st.name, "arms": r.arms, "phase": r.phase,

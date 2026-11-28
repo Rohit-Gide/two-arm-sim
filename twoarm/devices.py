@@ -226,6 +226,7 @@ class Devices:
             a = self._arm(arm)
             if action not in ("on", "off"):
                 raise SimError(400, "bad_dispense", 'action must be "on" or "off"')
+            self._require(arm, "nozzle")
             lag = self._valve(a, "disp", action == "on")
             self._log(arm, "dispense", {"action": action})
             return {"ok": True, "action": action, "duration": round(lag + 3 * S.PROCESS["tau_s"], 3)}

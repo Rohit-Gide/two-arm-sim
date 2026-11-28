@@ -112,6 +112,9 @@ class Driver:
 def s2(d: Driver):
     """Nominal S2, with arm B queued in parallel (WAIT_PERMIT) and the shield probed by bad proposals."""
     d.reset("s2_handover")
+    # the document's S2: A picks by suction. A starts with jaws fitted: a suction pick is refused until it changes tool
+    d.propose(arm="a", skill="PICK", station="table_a", part="bar", tool="vacuum", expect="TOOL_NOT_FITTED")
+    d.run(arm="a", skill="TOOL_CHANGE", params={"tool": "vacuum"})
     d.propose(arm="b", skill="PLACE", station="table_b", part="bar", expect="NOT_ENABLED")      # B holds nothing
     d.propose(arm="a", skill="MOVE_TO", params={"pos": [3.0, 0.0, 1.0]}, expect="UNREACHABLE")
     d.propose(arm="a", skill="MOVE_TO", params={"pos": [0.0, -0.55, 1.0]}, expect="ZONE_NOT_HELD")  # into H, unclaimed
@@ -168,6 +171,7 @@ def f_vacuum_leak(d: Driver):
     """The suction cup's line leaks (in the physics). At the pick the seal never reaches its vacuum: refused before
     lifting. Fixed and re-picked, the leak returns mid-carry: the pressure guard catches the drop as it happens."""
     d.reset("s2_handover")
+    d.run(arm="a", skill="TOOL_CHANGE", params={"tool": "vacuum"})
     d.post("/sup/inject", kind="vacuum_leak", arm="a", fraction=0.6)
     _, res = d.run(expect_ok=False, arm="a", skill="PICK", station="table_a", part="bar")
     d.log(f"  pick with a leaking cup: {res}")

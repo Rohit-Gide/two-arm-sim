@@ -1,5 +1,5 @@
-"""Offline check of a recipe, before it ever runs: explore every reachable marking of its uncoloured skeleton,
-INCLUDING failures, recoveries and reconciliation, and report
+"""Offline check of a recipe(task specific topology,they are grouped and used for every skills,object,bounds given), before it ever runs: explore every reachable marking of its uncoloured skeleton,
+INCLUDING failures, recoveries and reconciliation, and report, this helps our GIDE orchestrator for fault recovery in loop later once deployed in real world.
 
   - invariant violations (zone mutex, arm exclusivity, custody conservation, station capacity) in any state;
   - traps: states from which the goal can no longer be reached (deadlocks and livelocks), except states where a
@@ -55,6 +55,8 @@ def skeleton(recipe):
                 part_places.add(o.place)
         trs.append((st.name + ":ok", ok_c, ok_p))
         alts = st.fail_skel or [{**{f"FAULT@{a}": 1 for a in st.arms}, UNV: 1}]
+        tools_read = [a.place for a in st.inputs if a.place.startswith("TOOL@")]
+        alts = [{**alt, **{tp: alt.get(tp, 0) + 1 for tp in tools_read if tp not in alt}} for alt in alts]   # tools come back
         for i, fail_p in enumerate(alts):                  # what a failure leaves: the recipe's rule or the generic one
             trs.append((f"{st.name}:fail{i}", {run: 1}, dict(fail_p)))
             add(*fail_p)
@@ -80,6 +82,13 @@ def skeleton(recipe):
     for p, _ in recipe.initial + W.nominal():              # the recipe's arms and zones, the WORLD's parts
         initial[p] = initial.get(p, 0) + 1
         add(p)
+    for arm, tool in W.tools["fitted"].items():            # the scene's tools: fitted, and in the racks
+        if tool:
+            initial[f"TOOL@{arm}"] = initial.get(f"TOOL@{arm}", 0) + 1
+            add(f"TOOL@{arm}")
+    for arm, rack in W.tools["rack"].items():
+        initial[f"RACK@{arm}"] = initial.get(f"RACK@{arm}", 0) + len(rack)
+        add(f"RACK@{arm}")
     for p, n in recipe.skel_initial:                       # e.g. parts already on a belt
         initial[p] = initial.get(p, 0) + n
         add(p)

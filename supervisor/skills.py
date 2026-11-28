@@ -102,8 +102,7 @@ def vac_pick_steps(arm, p, park):
     g = [p["pos"][0], p["pos"][1], top + CUP_OFF - 0.004]          # 4 mm into the face: the cup's slide gives
     return [
         ("phase", F.APPROACH),
-        ("grip", arm, "open", None),
-        ("vacuum", arm, "extend"),
+        ("vacuum", arm, "extend"),                               # a vacuum tool: no jaws to open
         ("pose", arm, [g[0], g[1], TRANSIT_Z], 0.0, 0.6),
         ("line", arm, g, 0.0, 0.1),
         ("phase", F.ACTION),
@@ -142,6 +141,37 @@ def vac_place_steps(arm, p, target, station, park):
         ("pose", arm, park, 0.0, 0.6),
         ("zone_exit", arm),
     ]
+
+
+def tool_change_steps(arm, old, new, sup):
+    """Put the fitted tool back in its own rack slot, take the new one from its slot (docked, hand empty)."""
+    docks = ((sup.adapter.io() or {}).get("tooling") or {}).get("docks", {})
+    d0, d1 = docks[old["home"]], docks[new["slot"]]
+    up = lambda d: [d[0], d[1], d[2] + 0.15]
+    base = kin.BASE[arm][:3, 3]                       # via point: tool pulled in over the arm's own base, high,
+    fwd = kin.BASE[arm][:3, 0]                        # so the swing to the rack stays out of every shared zone
+    via = [float(base[0] + 0.55 * fwd[0]), float(base[1] + 0.55 * fwd[1]), 1.30]
+    steps = [("phase", F.APPROACH)]
+    if old["tool"] in ("vacuum", "dispenser"):
+        steps.append(("vacuum", arm, "retract"))
+    steps += [
+        ("pose", arm, via, 0.0, 0.5),
+        ("pose", arm, up(d0), 0.0, 0.5),
+        ("line", arm, d0, 0.0, 0.08),
+        ("phase", F.ACTION),
+        ("tool", arm, "release", old["home"]),
+        ("line", arm, up(d0), 0.0, 0.2),
+        ("line", arm, up(d1), 0.0, 0.3),
+        ("line", arm, d1, 0.0, 0.08),
+        ("tool", arm, "lock", new["slot"]),
+        ("phase", F.VERIFY),
+        ("verify_tool", arm, new["tool"]),
+        ("phase", F.RETREAT),
+        ("line", arm, up(d1), 0.0, 0.2),
+        ("pose", arm, via, 0.0, 0.5),
+        ("pose", arm, sup.W.parks[arm], 0.0, 0.5),
+    ]
+    return steps
 
 
 def home_steps(arm):
@@ -554,6 +584,17 @@ class Executor:
                 self._intercept_hover(step[1], step[2])
             elif k == "intercept_descend":
                 self._intercept_descend(step[1], step[2])
+            elif k == "tool":
+                _, arm, action, slot = step
+                self._send(f"/api/arm/{arm}/tool", action=action, slot=slot)
+                want = None if action == "release" else ((self.ad.io() or {}).get("tooling") or {}).get("slots", {}).get(slot)
+                self._poll(lambda s: (((self.ad.io() or {}).get("tooling") or {}).get("fitted") or {}).get(arm, "?") == want,
+                           2.0, "TOOL_NOT_" + ("RELEASED" if action == "release" else "LOCKED"), {"arm": arm, "slot": slot})
+            elif k == "verify_tool":
+                got = (((self.ad.io() or {}).get("tooling") or {}).get("fitted") or {}).get(step[1])
+                self.evidence["tool"] = {"arm": step[1], "fitted": got, "want": step[2], "ok": got == step[2]}
+                if got != step[2]:
+                    raise SkillFail("TOOL_NOT_VERIFIED", self.evidence["tool"])
             elif k == "belt_hold":
                 self.sup.belt_hold(self.run_id, step[1])
             elif k == "dispense_seam":
@@ -578,7 +619,7 @@ class Executor:
         the ledger has it), then leave the shared belt zone to this arm's stage point."""
         try:
             self.sup.belt_hold(self.run_id, False)
-            if (self._sensors()["arms"][arm].get("vacuum") or {}).get("on"):
+            if (self._sensors()["arms"][arm].get("vacuum") or {}).get("on") and self._sensors()["arms"][arm].get("tool") == "vacuum":
                 self.ad.cmd(f"/api/arm/{arm}/vacuum", action="off")
                 end = time.monotonic() + 1.0
                 while time.monotonic() < end and (self._sensors()["arms"][arm].get("vacuum") or {}).get("pressure_bar", 0) < -0.05:

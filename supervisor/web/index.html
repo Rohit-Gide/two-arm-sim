@@ -203,6 +203,7 @@ async function refresh() {
     drawNet(st); drawFsm(st); drawTiles(st); drawLogs(st);
     const occ = Object.entries(st.vio.read);
     $("#world").innerHTML = st.world.map((w) => `<div><b style="color:${STATUS[w.status] || "#ccc"}">${esc(w.part)}</b> · ${esc(w.place)} · ${w.unknown ? '<span class="bad">unknown object: identify it (operator)</span>' : esc(w.status)}</div>`).join("") +
+      (st.tools || []).map((t) => `<div><b style="color:var(--ab)">${esc(t.id)}</b> · ${esc(t.place)}${t.slot ? " · " + esc(t.slot) : ""}</div>`).join("") +
       `<div class="dim">stations free in the ledger: ${occ.map(([s]) => (st.places["FREE@" + s] || []).length ? s : null).filter(Boolean).join(", ") || "none"}</div>`;
   } catch (e) { $("#mode").textContent = "offline"; $("#mode").style.color = "var(--dim)"; }
   setTimeout(refresh, 150);

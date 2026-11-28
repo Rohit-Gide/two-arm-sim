@@ -224,7 +224,6 @@ def pick_steps(arm, p, sup):
     guess = [float(pr[0][0]), min(max(float(pr[0][1]), lo), hi), pr[1] + K.CUP_OFF + K.Executor.HOVER_DZ] if pr else [0.0, 0.0, 1.0]
     return [
         ("phase", F.APPROACH),
-        ("grip", arm, "open", None),
         ("vacuum", arm, "extend"),
         ("intercept_hover", arm, p["part"], guess),
         ("phase", F.ACTION),
@@ -274,13 +273,13 @@ def pick_fail(arm):
 
 # ------------------------------------------------------------------ the recipe
 def s3_sort():
-    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok
+    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
     Z = "C"
     zones = {Z: {"x": [-0.3, 0.3], "y": [-1.35, 1.35], "z": [0.0, 1.2]}}
     skills = []
     for arm in ARMS:
         A = arm.upper()
-        skills.append(SkillT(
+        skills.append(need(SkillT(
             f"{A}_PICK_BELT", [arm], "PICK_BELT", "belt",
             inputs=[Arc(f"READY@{arm}", "arm"), Arc(f"QUEUE@{arm}", "p", {"part": "$part"}), Arc(f"ZONE_{Z}:free", "z")],
             grants=[Out(f"ZONE_{Z}:{arm}", token=_zone_tok(Z, arm))],
@@ -290,7 +289,7 @@ def s3_sort():
             update=lambda v, res, prm, arm=arm: {"p": {"grasp": {"arm": arm, "dx": 0.0, "tool": "vacuum"}, "status": "verified",
                                                        "evidence": res["evidence"]}},
             check=check_intercept, on_fail=pick_fail(arm),
-            fail_skel=[{f"READY@{arm}": 1, "BELT": 1}, {f"FAULT@{arm}": 1, "PART?unverified": 1}]))
+            fail_skel=[{f"READY@{arm}": 1, "BELT": 1}, {f"FAULT@{arm}": 1, "PART?unverified": 1}]), arm, "cup"))
         for cls, bin_ in W.extra["sort"][arm].items():
             skills.append(SkillT(
                 f"{A}_PLACE_{bin_.upper()}", [arm], "PLACE", bin_,

@@ -34,8 +34,12 @@ def io(api):
     return api.handle("GET", "/api/io")[1]
 
 
+def fit(api, arm, tool):
+    ok(api, "/api/inject", kind="fit_tool", arm=arm, tool=tool)      # an operator's manual change (tests only)
+
+
 def suck_bar(api, x=-0.95):
-    ok(api, "/api/arm/a/gripper", action="open")
+    fit(api, "a", "vacuum")
     ok(api, "/api/arm/a/vacuum", action="extend")
     ok(api, "/api/arm/a/move_pose", pos=[x, 1.0, 1.0], tool_down=0, wait=True)
     ok(api, "/api/arm/a/move_line", pos=[x, 1.0, CUP_DOWN], speed=0.1, wait=True)
@@ -80,7 +84,7 @@ def test_one_cup_off_the_centre_of_mass_peels(api):
 
 
 def test_the_cup_cannot_hold_the_beam(api):
-    ok(api, "/api/arm/a/gripper", action="open")
+    fit(api, "a", "vacuum")
     ok(api, "/api/arm/a/vacuum", action="extend")
     ok(api, "/api/arm/a/move_pose", pos=[0.0, 0.55, 1.0], tool_down=0, wait=True)
     ok(api, "/api/arm/a/move_line", pos=[0.0, 0.55, 0.78 + 0.035 - 0.002], speed=0.1, wait=True)
@@ -109,8 +113,25 @@ def test_valve_lag_delays_the_jaws_and_noise_moves_the_readings():
         sim.stop_thread()
 
 
+def test_a_tool_change_at_the_rack(api):
+    docks = io(api)["tooling"]["docks"]
+    status, r = api.handle("POST", "/api/arm/a/tool", {"action": "release", "slot": "rack_a/1"})
+    assert status == 409 and r["error"] == "not_docked"
+    d1, d0 = docks["rack_a/1"], docks["rack_a/0"]
+    ok(api, "/api/arm/a/move_pose", pos=[d1[0], d1[1], d1[2] + 0.15], tool_down=0, wait=True)
+    ok(api, "/api/arm/a/move_line", pos=d1, tool_down=0, speed=0.1, wait=True)
+    ok(api, "/api/arm/a/tool", action="release", slot="rack_a/1", wait=True)
+    assert io(api)["tooling"]["fitted"]["a"] is None and io(api)["tooling"]["slots"]["rack_a/1"] == "jaws"
+    assert api.handle("POST", "/api/arm/a/gripper", {"action": "close"})[1]["error"] == "no_jaws"
+    ok(api, "/api/arm/a/move_line", pos=[d0[0], d0[1], d0[2] + 0.15], tool_down=0, speed=0.2, wait=True)
+    ok(api, "/api/arm/a/move_line", pos=d0, tool_down=0, speed=0.1, wait=True)
+    ok(api, "/api/arm/a/tool", action="lock", slot="rack_a/0", wait=True)
+    assert io(api)["tooling"]["fitted"]["a"] == "vacuum"
+    ok(api, "/api/arm/a/vacuum", action="extend", wait=True)
+
+
 def test_an_ideal_world_has_no_lag_and_no_noise(api):
     r = ok(api, "/api/arm/a/gripper", action="close")
     assert api.state()["arms"]["a"]["gripper"]["target"] == 0.0 and r["duration"] == pytest.approx(0.1 / 0.15, abs=0.01)
-    assert io(api)["vacuum"]["a"]["pressure_bar"] == 0.0
+    assert io(api)["vacuum"]["a"]["pressure_bar"] == 0.0 and io(api)["tooling"]["fitted"] == {"a": "jaws", "b": "jaws"}
     assert np.isclose(api.state()["arms"]["a"]["wrist"]["force"][0], 0.0, atol=0.05)

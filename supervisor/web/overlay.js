@@ -1,47 +1,16 @@
 // 3D overlay for the two-arm-sim viewer: zones coloured by who holds their lock, the supervisor's LEDGER of where
 // each part is (a ghost box + label, coloured by verified / stale / unverified, red when the auditor disagrees),
 // each arm's FSM state, and the supervisor mode. Loaded by the viewer as ?overlay=<this url>.
-import { cell } from "./cell.js";
 const SUP = new URL("..", import.meta.url).href.replace(/\/$/, "");
 const OWNER = { "": "#3ecf8e", a: "#4cc2ff", b: "#ff9d4c", ab: "#c08cff" };
 const STATUS = { verified: "#3ecf8e", stale: "#f5b942", unverified: "#ff5a5a" };
 
-export default function overlay({ THREE, scene, S, onState }) {
+export default function overlay({ THREE, scene, S, cell, onState }) {
   const root = new THREE.Group();
   root.name = "supervisor-overlay";
   scene.add(root);
   let sim = null;
-  const dressing = cell({ THREE, root });
-  onState((st) => { sim = st; drawSceneExtras(st); dressing.onSim(st); });
-
-  // scene extras the stock viewer does not draw: the tray's handle (S4) and the sealant bead laid on it
-  const handle = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.05, 0.08),
-    new THREE.MeshStandardMaterial({ color: "#64748b", roughness: 0.4, metalness: 0.8 }));
-  handle.visible = false; root.add(handle);
-  const beadMat = new THREE.LineBasicMaterial({ color: "#f97316", linewidth: 3 });
-  const beads = new THREE.Group(); root.add(beads);
-  function drawSceneExtras(st) {
-    const tray = st.parts && st.parts.tray;
-    if (!tray) { handle.visible = false; return; }
-    const M = tray.pose.matrix, m = new THREE.Matrix4();
-    m.set(...M[0], ...M[1], ...M[2], ...M[3]);
-    handle.position.set(0, 0, 0.055).applyMatrix4(m);
-    handle.quaternion.setFromRotationMatrix(m);
-    handle.visible = true;
-  }
-  async function beadTick() {
-    try {
-      const b = await fetch("/api/bead").then((r) => r.json());
-      beads.clear();
-      for (const seg of b.segments_world || []) {
-        if (seg.length < 2) continue;
-        const g = new THREE.BufferGeometry().setFromPoints(seg.map((p) => new THREE.Vector3(p[0], p[1], p[2] + 0.004)));
-        beads.add(new THREE.Line(g, beadMat));
-      }
-    } catch {}
-    setTimeout(beadTick, 500);
-  }
-  beadTick();
+  onState((st) => { sim = st; });
 
   function label(text, color, scale = 0.0016) {
     const c = document.createElement("canvas");
@@ -113,7 +82,11 @@ export default function overlay({ THREE, scene, S, onState }) {
   }
 
   function draw(st) {
-    dressing.onSup(st);
+    if (cell) {                                    // the viewer's stack light shows the supervisor while it runs
+      const f = Object.values(st.fsm || {});
+      cell.stackLight(st.mode !== "AUTO" || f.some((x) => x.state === "FAULT") ? "red"
+        : f.some((x) => ["WAIT_PERMIT", "PAUSED", "RECOVERY"].includes(x.state)) ? "amber" : "green");
+    }
     Object.values(cache).forEach((e) => (e.s.visible = false));
     const susp = st.mode !== "AUTO";
     banner.textContent = `SUPERVISOR · ${st.mode}${susp && st.suspend_reason ? " · " + st.suspend_reason.reason : ""} · ${st.recipe.name}`;
