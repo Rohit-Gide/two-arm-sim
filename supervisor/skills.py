@@ -143,23 +143,31 @@ def vac_place_steps(arm, p, target, station, park):
     ]
 
 
+def first_empty_slot(tooling, arm):
+    free = [s for s, t in sorted(tooling.get("slots", {}).items()) if s.startswith(f"rack_{arm}/") and not t]
+    return free[0] if free else None
+
+
 def tool_change_steps(arm, old, new, sup):
     """Put the fitted tool back in its own rack slot, take the new one from its slot (docked, hand empty)."""
-    docks = ((sup.adapter.io() or {}).get("tooling") or {}).get("docks", {})
-    d0, d1 = docks[old["home"]], docks[new["slot"]]
+    tooling = (sup.adapter.io() or {}).get("tooling") or {}
+    docks = tooling.get("docks", {})
+    put = first_empty_slot(tooling, arm)
+    d0, d1 = docks[put], docks[new["slot"]]
     up = lambda d: [d[0], d[1], d[2] + 0.15]
     base = kin.BASE[arm][:3, 3]                       # via point: tool pulled in over the arm's own base, high,
     fwd = kin.BASE[arm][:3, 0]                        # so the swing to the rack stays out of every shared zone
     via = [float(base[0] + 0.55 * fwd[0]), float(base[1] + 0.55 * fwd[1]), 1.30]
     steps = [("phase", F.APPROACH)]
-    if old["tool"] in ("vacuum", "dispenser"):
+    cat = tooling.get("catalog", {}).get(old["tool"], {})
+    if cat.get("cup") or cat.get("nozzle"):
         steps.append(("vacuum", arm, "retract"))
     steps += [
         ("pose", arm, via, 0.0, 0.5),
         ("pose", arm, up(d0), 0.0, 0.5),
         ("line", arm, d0, 0.0, 0.08),
         ("phase", F.ACTION),
-        ("tool", arm, "release", old["home"]),
+        ("tool", arm, "release", put),
         ("line", arm, up(d0), 0.0, 0.2),
         ("line", arm, up(d1), 0.0, 0.3),
         ("line", arm, d1, 0.0, 0.08),
@@ -343,6 +351,11 @@ class Executor:
                 if pbar > c["min_bar"]:
                     self.sup.emit("EVT_CUSTODY_LOST", arm=a, pressure_bar=pbar)
                     raise SkillFail("CUSTODY_LOST", {"arm": a, "tool": "vacuum", "pressure_bar": pbar})
+            elif c and self._switches(a, st):
+                ri = (st.get("signals") or {}).get("RI", {})
+                if not ri.get("RI[3]") or ri.get("RI[2]"):
+                    self.sup.emit("EVT_CUSTODY_LOST", arm=a, RI3=ri.get("RI[3]"), RI2=ri.get("RI[2]"))
+                    raise SkillFail("CUSTODY_LOST", {"arm": a, "RI[3] part": ri.get("RI[3]"), "RI[2] closed_empty": ri.get("RI[2]")})
             elif c:
                 g = st["gripper"]
                 if g["squeeze_n"] < 0.5 * c["force"] or not (c["width"] - 0.008 <= g["width"] <= c["width"] + 0.006):
@@ -417,6 +430,15 @@ class Executor:
             return
         raise SkillFail("GRIPPER_TIMEOUT", {"arm": arm, "width": w, "target": target, "moved": moved})
 
+    def _switches(self, arm, st=None):
+        """Does arm's fitted tool sense its jaws by switches only (pneumatic)? Then width is not a sensor."""
+        st = st or self._sensors()["arms"][arm]
+        return st.get("tool") == "pneumatic"
+
+    @staticmethod
+    def _ri(s, arm):
+        return ((s["arms"][arm].get("signals") or {}).get("RI")) or {}
+
     def _poll(self, pred, timeout, code, detail):
         """Wait (watching health and custody) until pred(sensors) holds; SkillFail(code) after timeout s."""
         end = time.monotonic() + timeout
@@ -457,11 +479,17 @@ class Executor:
                 self.sup.set_phase(self.run_id, step[1])
             elif k == "grip":
                 _, arm, action, force = step
-                body = {"action": action}
-                if force:
-                    body["force"] = force
-                r = self._send(f"/api/arm/{arm}/gripper", **body)
-                self._await_grip(arm, r["target"], r.get("duration", 1.0))
+                if self._switches(arm):                     # pneumatic jaws: FANUC-style outputs, switch inputs
+                    bar = 6.0 * min(1.0, (force or 500.0) / 500.0)
+                    self._send(f"/api/arm/{arm}/io", set={"AO[1]": round(bar, 3), "RO[1]" if action == "close" else "RO[2]": True})
+                    want = (lambda ri: ri["RI[3]"] or ri["RI[2]"]) if action == "close" else (lambda ri: ri["RI[1]"])
+                    self._poll(lambda s: want(self._ri(s, arm)), 2.0, "GRIPPER_TIMEOUT", {"arm": arm, "action": action})
+                else:
+                    body = {"action": action}
+                    if force:
+                        body["force"] = force
+                    r = self._send(f"/api/arm/{arm}/gripper", **body)
+                    self._await_grip(arm, r["target"], r.get("duration", 1.0))
             elif k == "pose":
                 _, arm, pos, yaw, sp = step
                 sp = self._speed_cap(arm, sp)
@@ -516,6 +544,18 @@ class Executor:
                 self._send(f"/api/arm/{step[1]}/soft_float", enabled=step[2], stiffness=step[3])
             elif k == "custody":
                 self.custody[step[1]] = step[2]
+            elif k == "verify_grasp" and self._switches(step[1]):
+                arm = step[1]                                # pneumatic: part-gripped switch on, closed-empty off
+                end = time.monotonic() + 1.0
+                while True:
+                    ri = self._ri(self._sensors(), arm)
+                    ok = ri["RI[3]"] and not ri["RI[2]"]
+                    if ok or time.monotonic() > end:
+                        break
+                    time.sleep(0.03)
+                self.evidence[f"grasp_{arm}"] = {"RI[3] part": ri["RI[3]"], "RI[2] closed_empty": ri["RI[2]"], "ok": ok}
+                if not ok:
+                    raise SkillFail("GRASP_NOT_VERIFIED", self.evidence[f"grasp_{arm}"])
             elif k == "verify_grasp":
                 _, arm, w, force = step
                 end = time.monotonic() + 1.0                 # the jaw force builds after the jaws stop ("force reached")
@@ -587,6 +627,8 @@ class Executor:
             elif k == "tool":
                 _, arm, action, slot = step
                 self._send(f"/api/arm/{arm}/tool", action=action, slot=slot)
+                if action == "release":
+                    self.evidence["tool_change"] = {"put": slot}
                 want = None if action == "release" else ((self.ad.io() or {}).get("tooling") or {}).get("slots", {}).get(slot)
                 self._poll(lambda s: (((self.ad.io() or {}).get("tooling") or {}).get("fitted") or {}).get(arm, "?") == want,
                            2.0, "TOOL_NOT_" + ("RELEASED" if action == "release" else "LOCKED"), {"arm": arm, "slot": slot})

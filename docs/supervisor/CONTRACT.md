@@ -217,16 +217,21 @@ standoff 2–12 mm, else `EVT_PROCESS_PAUSE` / `PROCESS_PAUSE`: the seam returns
 (its progress), A stays holding, B needs recovery; the next `DISPENSE` resumes there. Bead verified ≥ 85 % of the
 path (`BEAD_NOT_VERIFIED`).
 
+**Sensing depends on the fitted tool.** Pneumatic jaws give no width: grasp verified by RI[3] on and RI[2] off
+(within 1 s), custody watched on RI[3] (and RI[2] staying off), release on RI[1]; grip force set by AO[1]. Servo jaws
+(`jaws`, `combo`): width window and squeeze force as before. Suction and dispensing: pressure (and RI[4]/RI[8]).
+The supervisor commands pneumatic jaws through RO[1]/RO[2] (the FANUC way) and counts the events they cause.
+
 **Tools are capability tokens.** `TOOL@arm` holds the fitted tool (`{id, tool, jaws, cup, nozzle, home}`), `RACK@arm`
 the parked ones; both are rebuilt from the tool-ID and slot sensors (authoritative: tools carry ID chips) on load,
 recovery, resume, and whenever the sensors disagree with the ledger for 1 s. A skill that needs a capability reads it
 (a read arc on `TOOL@arm` filtered on `jaws`/`cup`/`nozzle`), so the net only enables it with such a tool fitted; a
 proposal may name the tool it wants (`"tool": "vacuum"`). `TOOL_CHANGE {params.tool}` (every recipe, every arm): hand
-empty (`HANDS_FULL`), the old tool's home slot empty (`RACK_SLOT_FULL`); a via point over the arm's own base keeps the
+empty (`HANDS_FULL`), an empty rack slot for the fitted tool (`RACK_FULL`; it goes to the first empty one); a via point over the arm's own base keeps the
 swing to the rack out of shared zones; verified by the tool-ID sensor (`TOOL_NOT_VERIFIED`). A failed skill gives back
 the tool token it held. Invariant: no tool id in the ledger twice.
 
-New rejection codes: `TOOL_NOT_FITTED`, `RACK_SLOT_FULL`, `SCENE_MISMATCH`, `HANDS_FULL`, `INTERCEPT_INFEASIBLE`, `NOT_YET`, `TRACK_LOST`, `ALL_SIDES_DONE`.
+New rejection codes: `TOOL_NOT_FITTED`, `RACK_FULL`, `SCENE_MISMATCH`, `HANDS_FULL`, `INTERCEPT_INFEASIBLE`, `NOT_YET`, `TRACK_LOST`, `ALL_SIDES_DONE`.
 New failure codes: `INTERCEPT_MISSED`, `INTERCEPT_TIMEOUT`, `PROCESS_PAUSE`, `PROCESS_PRESSURE_LOW`,
 `BEAD_NOT_VERIFIED`, `NOZZLE_NOT_OUT`.
 

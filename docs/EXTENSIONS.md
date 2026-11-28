@@ -73,9 +73,35 @@ Each arm carries a tool-changer master on its flange; one TOOL is fitted to it (
 
 | tool | has | used in |
 |---|---|---|
-| `jaws` | pneumatic parallel jaws (the given simulator's original gripper) | default scene (both arms), S2 arm B, S4 arm A |
+| `pneumatic` | pneumatic parallel jaws: open/close valves, force by air pressure (AO[1], 500 N at 6 bar), sensed by switches only | default scene (both arms), S2 arm B, S4 arm A |
+| `jaws` | servo (electric) parallel jaws: commanded width and force, measured width: the given simulator's original gripper, kept as a configuration | racks (default scene) |
 | `vacuum` | suction cup on a pneumatic slide, no jaws | S2 arm A (after a tool change), S3 both arms |
 | `dispenser` | sealant nozzle on the slide, no jaws | S4 arm B |
+| `combo` | servo jaws + the cup on its slide: step 3a's combined tool, kept as a configuration | rack B (default scene) |
+
+Every configuration stays selectable: a scene stocks or fits it (`S.TOOLING` in `twoarm/scenes.py`), a tool change
+fits it from a rack, or the `fit_tool` test hook fits it directly. A pneumatic tool refuses intermediate widths
+(`409 no_proportional`); `/gripper` open/close works for every jaw tool, so the standard API is unchanged.
+
+### FANUC-style I/O (step 3)
+
+`GET /api/io` → `signals.{a|b}` is each arm's I/O image; `POST /api/arm/{a|b}/io {"set": {"RO[1]": true, "AO[1]": 6}}`
+writes outputs, which act through the same valves as the other endpoints. Only the fitted tool's signals are live.
+
+| port | meaning |
+|---|---|
+| RO[1] / RO[2] | jaws close / open (double solenoid) |
+| RO[3] | vacuum on |
+| RO[5] | slide out |
+| RO[6] | dispense on |
+| AO[1] | grip pressure, bar (pneumatic force) |
+| RI[1] / RI[2] | jaws open / jaws closed empty |
+| RI[3] | part gripped (closing, stopped between the stops) |
+| RI[4] | vacuum OK (≤ -0.5 bar) |
+| RI[5] / RI[6] | slide out / in |
+| RI[7] | tool locked (changer) |
+| RI[8] | dispense pressure OK (≥ 3 bar) |
+| AI[1] / AI[2] | vacuum / dispense line pressure, bar |
 
 Only the fitted tool collides, holds and is drawn; a command it cannot do is refused (`409 no_jaws`, `no_cup`,
 `no_slide`, `no_nozzle`). Each arm has a rack beside its base (`rack_a`, `rack_b`, three slots). A tool is released
@@ -126,7 +152,7 @@ what stands in the cell (`twoarm/scenes.py`). `--scene default` (the default) is
 `POST /api/inject {kind "dispense_pressure_drop", arm, to_bar}`; event `dispense`.
 
 Tests: `tests/test_scenes.py` (default scene unchanged; belt transport by friction and camera latency; tray held,
-bead laid, no bead without pressure) and `tests/test_ext.py` (incl. a tool change at the rack). 33 tests in all.
+bead laid, no bead without pressure) and `tests/test_ext.py` (incl. a tool change at the rack). 35 tests in all.
 
 ## Open questions for upstream
 

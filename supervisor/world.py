@@ -29,7 +29,8 @@ class World:
     parks: dict
     dynamic: bool = False          # parts appear at run time (from the camera)
     extra: dict = field(default_factory=dict)
-    tools: dict = field(default_factory=lambda: {"fitted": {"a": "jaws", "b": "jaws"}, "rack": {"a": ["vacuum"], "b": ["vacuum"]}})
+    tools: dict = field(default_factory=lambda: {"fitted": {"a": "pneumatic", "b": "pneumatic"},
+                                                 "rack": {"a": ["vacuum", "jaws"], "b": ["vacuum", "combo"]}})
 
     def prefix(self, st):
         return self.stations[st]["sensor"]
@@ -85,7 +86,7 @@ S3_STATIONS = {n: dict(xy=list(xy), top=0.0, sensor=n, capacity=None, drop_z=0.6
 S3_STATIONS["bin_end"] = dict(xy=[0.0, -1.5], top=0.0, sensor="bin_end", capacity=None,
                               region=[-0.45, 0.45, -2.1, -1.31, 0.0, 0.6])
 S3 = World("s3_sort", S3_STATIONS, [], lambda: [], {"a": [-0.5, 0.0, 1.1], "b": [0.5, 0.0, 1.1]}, dynamic=True,
-           tools={"fitted": {"a": "vacuum", "b": "vacuum"}, "rack": {"a": ["jaws"], "b": ["jaws"]}},
+           tools={"fitted": {"a": "vacuum", "b": "vacuum"}, "rack": {"a": ["pneumatic"], "b": ["pneumatic"]}},
            extra=dict(belt_top=0.75, belt_axis=[0.0, -1.0, 0.0], belt_end_y=-1.30, fov_y=[-1.3, 1.3],
                       window={"a": [-0.55, 0.65], "b": [-0.55, 0.65]},       # y range where each arm intercepts
                       lane_x={"a": -0.09, "b": 0.09},
@@ -103,7 +104,7 @@ def _s4_nominal():
 
 S4 = World("s4_process", S4_STATIONS, ["tray"], _s4_nominal,
            {"a": [-0.55, 0.35, 1.15], "b": [0.75, -0.35, 1.15]},
-           tools={"fitted": {"a": "jaws", "b": "dispenser"}, "rack": {"a": ["vacuum"], "b": ["jaws"]}},
+           tools={"fitted": {"a": "pneumatic", "b": "dispenser"}, "rack": {"a": ["vacuum"], "b": ["pneumatic"]}},
            extra=dict(present=[0.0, 0.0, 1.055], seam_inset=0.015, seam_trim=0.03, standoff=0.006))
 
 WORLDS = {w.scene: w for w in (DEFAULT, S3, S4)}

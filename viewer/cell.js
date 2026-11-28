@@ -50,15 +50,16 @@ export function cell({ THREE, root, arms }) {
     body.position.z = 0.07 - TCP_Z; g.add(body);
     const plate = new THREE.Mesh(along(new THREE.CylinderGeometry(0.05, 0.05, 0.02, 32)), steel);
     plate.position.z = 0.01 - TCP_Z; g.add(plate);
-    if (kind === "jaws") {
+    if (kind === "jaws" || kind === "pneumatic" || kind === "combo") {
       for (const s of [1, -1]) {
         const f = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.02, 0.10), steel);
         f.position.set(0, s * 0.06, 0.17 - TCP_Z); g.add(f);
       }
-    } else {
+    }
+    if (kind !== "jaws" && kind !== "pneumatic") {
       const rod = new THREE.Mesh(along(new THREE.CylinderGeometry(0.007, 0.007, 0.04, 16)), steel);
       rod.position.z = BODY_FACE - TCP_Z + 0.02; g.add(rod);
-      const end = kind === "vacuum" ? cupModel(mat("#5b6573", 0.6, 0.1)) : nozzleModel(mat("#3a3f46"));
+      const end = kind === "dispenser" ? nozzleModel(mat("#3a3f46")) : cupModel(mat("#5b6573", 0.6, 0.1));
       end.position.z = CUP_Z0 - TCP_Z; g.add(end);
     }
     g.rotation.x = Math.PI;                                               // hanging tool-down in its fork
@@ -85,8 +86,9 @@ export function cell({ THREE, root, arms }) {
       const a = sim.arms[arm];
       if (!a) continue;
       const tool = fitted ? fitted[arm] : "jaws";                        // a simulator without tools: the original jaws
-      arms[arm].fingers.forEach((f) => (f.visible = tool === "jaws"));
-      const slide = tool === "vacuum" || tool === "dispenser";
+      const cat = (io && io.tooling && io.tooling.catalog && io.tooling.catalog[tool]) || { jaws: tool !== null };
+      arms[arm].fingers.forEach((f) => (f.visible = !!cat.jaws));
+      const slide = !!(cat.cup || cat.nozzle);
       t.g.visible = slide;
       if (!slide || !io) continue;
       const M = a.tcp.world.matrix, m = new THREE.Matrix4();
@@ -97,7 +99,7 @@ export function cell({ THREE, root, arms }) {
       const rodTop = BODY_FACE - TCP_Z, rodEnd = zc - CUP_HALF;
       t.rod.scale.set(1, 1, Math.max(0.001, rodEnd - rodTop));
       t.rod.position.z = (rodTop + rodEnd) / 2;
-      t.cup.visible = tool === "vacuum"; t.nozzle.visible = tool === "dispenser";
+      t.cup.visible = !!cat.cup; t.nozzle.visible = !!cat.nozzle;
       t.cup.position.z = zc; t.nozzle.position.z = zc;
       const sealed = v.vacuum_on && v.pressure_bar <= -0.4;
       t.lipMat.color.set(sealed ? "#22c55e" : v.vacuum_on ? "#f59e0b" : "#5b6573");

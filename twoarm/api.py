@@ -41,6 +41,7 @@ ENDPOINTS = [
     ("POST", "/api/conveyor", "{speed? m/s, feed_one? {class?, lane?}, auto? {period_s, count} | false} the belt and its feeder (scene s3_sort)"),
     ("POST", "/api/arm/{a|b}/dispense", '{action "on"|"off"} the dispensing process (scene s4_process)'),
     ("GET", "/api/bead", "the bead laid on the process part, in its frame and in the world (scene s4_process)"),
+    ("POST", "/api/arm/{a|b}/io", '{set: {"RO[1]": true, "AO[1]": 6.0, ...}} FANUC-style robot outputs (signals in GET /api/io)'),
     ("POST", "/api/arm/{a|b}/tool", '{action "release"|"lock", slot "rack_a/0"} change the fitted tool at the arm\'s rack (docked, hand empty)'),
 ]
 
@@ -243,6 +244,9 @@ class Api:
                 return self._after(arm, b, s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check))
             if cmd == "gripper":
                 return self._after(arm, b, s.gripper(arm, b.get("width"), b.get("action"), b.get("force")))
+            if cmd == "io":
+                with s.lock:
+                    return s.set_io(arm, b.get("set") or {})
             if cmd == "tool":
                 return self._after(arm, b, s.tool(arm, b.get("action"), b.get("slot")))
             if cmd == "dispense":

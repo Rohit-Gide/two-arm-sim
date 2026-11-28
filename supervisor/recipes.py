@@ -71,10 +71,6 @@ def _zone_tok(z, by=None):
     return {"kind": "zone", "zone": z, **({"by": by} if by else {})}
 
 
-#: which rack slot each tool type lives in (the scenes stock the racks this way)
-TOOL_SLOT = {"vacuum": 0, "jaws": 1, "dispenser": 2}
-
-
 def need(st, arm, cap):
     """The skill needs capability `cap` ("jaws" | "cup" | "nozzle") on arm's fitted tool: a read arc on TOOL@arm.
     The net then only enables it with such a tool fitted (the document's robot capability tokens)."""
@@ -90,10 +86,9 @@ def tool_change_check(sup, v, prm):
     held = [t for p, t in sup.net.find(lambda t: t.get("kind") == "part") if p.startswith("HELD@") and arm in p.split("@")[1]]
     if held or (s and sup._holding(s, arm)):
         return "HANDS_FULL", {"arm": arm, "hint": "a tool is changed with an empty hand"}
-    slots = ((sup.adapter.io() or {}).get("tooling") or {}).get("slots", {})
-    home = v["old"]["home"]
-    if slots.get(home):
-        return "RACK_SLOT_FULL", {"slot": home, "holds": slots[home]}
+    tooling = (sup.adapter.io() or {}).get("tooling") or {}
+    if not K.first_empty_slot(tooling, arm):
+        return "RACK_FULL", {"rack": f"rack_{arm}", "hint": "no empty slot to put the fitted tool in"}
     return None
 
 
@@ -106,7 +101,7 @@ def _generic_arm_skills():
                           ok_out=[Out(f"READY@{a}", "arm"), Out(f"TOOL@{a}", "new"), Out(f"RACK@{a}", "old")],
                           steps=lambda v, prm, a=a: K.tool_change_steps(a, v["old"], v["new"], prm["_sup"]),
                           update=lambda v, res, prm, a=a: {"new": {"slot": None, "status": "verified"},
-                                                           "old": {"slot": v["old"]["home"], "status": "verified"}},
+                                                           "old": {"slot": res["evidence"]["tool_change"]["put"], "status": "verified"}},
                           check=tool_change_check,
                           on_fail=lambda v, code, d, a=a: [(f"FAULT@{a}", v["arm"]), (f"TOOL?{a}", {**v["old"], "status": "stale"}),
                                                            (f"TOOL?{a}", {**v["new"], "status": "stale"})],

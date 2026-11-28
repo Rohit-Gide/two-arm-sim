@@ -134,11 +134,10 @@ class Supervisor:
 
     # ------------------------------------------------------------------ tools (capability tokens)
     def _tool_token(self, arm, tool, slot=None):
-        from .recipes import TOOL_SLOT
         from twoarm.tools import TOOLS
         caps = TOOLS[tool]
         return {"kind": "tool", "id": f"{arm}.{tool}", "tool": tool, "arm": arm, "jaws": caps["jaws"], "cup": caps["cup"],
-                "nozzle": caps["nozzle"], "home": f"rack_{arm}/{TOOL_SLOT[tool]}", "slot": slot, "status": "verified"}
+                "nozzle": caps["nozzle"], "sensing": caps["sensing"], "slot": slot, "status": "verified"}
 
     def _tools_from_sensors(self, why):
         """Tool tokens = what the tool-ID sensor says is fitted and what the rack slots sense. Tools are cell
@@ -607,8 +606,12 @@ class Supervisor:
         return {"ok": True, "arms": arms}
 
     def _holding(self, s, a):
-        """Jaws squeezing something, or the cup holding a vacuum (the sensors, not the ledger)."""
-        g = s["arms"][a]["gripper"]
+        """Jaws on something, or the cup holding a vacuum (the sensors, not the ledger). Pneumatic jaws report it only
+        by their part-gripped switch RI[3]; servo jaws by squeeze force and width."""
+        st = s["arms"][a]
+        if st.get("tool") == "pneumatic":
+            return bool(((st.get("signals") or {}).get("RI") or {}).get("RI[3]")) or self._sucking(s, a)
+        g = st["gripper"]
         return (g["squeeze_n"] >= 50 and g["width"] > 0.01) or self._sucking(s, a)
 
     @staticmethod
@@ -646,14 +649,31 @@ class Supervisor:
             self.emit("EVT_RECOVERY_STEP", step=f"fault came back after reset (attempt {attempt + 1})", faults=still)
         raise K.SkillFail("FAULT_PERSISTS", {"faults": still})
 
+    def _supported_station(self, s, a):
+        """The station right under arm a's tool whose presence sensor is on: what the jaws hold rests on it."""
+        tcp = s["arms"][a]["tcp"]["world"]["pos"]
+        vio = self.vio.read()
+        for st, v in self.W.stations.items():
+            if vio.get(st) and abs(tcp[0] - v["xy"][0]) < 0.35 and abs(tcp[1] - v["xy"][1]) < 0.35 and tcp[2] < v["top"] + 0.25:
+                return st
+        return None
+
     def _recover(self, arms):
         ad = self.adapter
         try:
             s = self._settle_and_reset(arms)
+            for a in arms:                            # jaws closed on a part that still rests on the station below:
+                st = self._supported_station(s, a) if s["arms"][a].get("tool") in ("pneumatic", "jaws", "combo") else None
+                if st and self._holding(s, a) and not self._sucking(s, a):      # let go, it stays where it lies
+                    ad.cmd(f"/api/arm/{a}/gripper", action="open")
+                    ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
+                    self.emit("EVT_RECOVERY_STEP", step=f"arm {a} opens: the part rests on {st}")
+                    time.sleep(0.8)
+                    s = ad.sensors()
             free = [a for a in arms if not self._holding(s, a)]
             for a in free:
                 tool = s["arms"][a].get("tool", "jaws")
-                if tool == "jaws":
+                if tool in ("jaws", "pneumatic", "combo"):
                     ad.cmd(f"/api/arm/{a}/gripper", action="open")
                 if tool == "vacuum" and (s["arms"][a].get("vacuum") or {}).get("on"):
                     ad.cmd(f"/api/arm/{a}/vacuum", action="off")
@@ -699,6 +719,9 @@ class Supervisor:
                                                [(f"ZONE_{tok['zone']}:free", {"kind": "zone", "zone": tok["zone"]})],
                                                t_now=self.now())
                                 self.emit("EVT_ZONE_EXITED", arm=tok.get("by"), zone=tok["zone"], why="recovery")
+                for p, tok in self.net.find(_is_part):  # what these arms held is re-verified after what recovery did
+                    if p.startswith("HELD@") and set(p.split("@")[1]) & set(arms):
+                        tok["status"] = "stale"
                 self._reconcile_locked("recovery", s)
                 self._tools_from_sensors("recovery")
                 for a in arms:
@@ -727,10 +750,10 @@ class Supervisor:
         def at(place):
             return place[5:] if place.startswith("PART@") else None
 
-        # unknown objects whose station is now empty disappear; they are re-detected below if still there
+        # unknown objects are re-detected, not remembered: a stale part may be what a station's sensor sees
         for place, tok in list(self.net.find(lambda t: _is_part(t) and t.get("unknown"))):
+            self.net.apply("RECONCILE_UNKNOWN_RECHECK", [(place, tok)], [], t_now=self.now(), note=why)
             if not vio.get(at(place) or ""):
-                self.net.apply("RECONCILE_UNKNOWN_GONE", [(place, tok)], [], t_now=self.now(), note=why)
                 changed.append({"part": tok["part"], "from": place, "to": None, "status": "gone"})
         todo = [(p, t) for p, t in self.net.find(_is_part)
                 if p not in run_places and not t.get("unknown") and (t.get("status") != "verified" or p == UNVERIFIED)]
@@ -750,8 +773,12 @@ class Supervisor:
                     return True                           # the ledger's own holder: the part rode with its tool
                 tcp = np.array(s["arms"][a]["tcp"]["world"]["pos"])
                 return float(np.linalg.norm(tcp - np.array(tok["pos"]))) <= reach
+            def fits(a):                                  # pneumatic jaws give no width: their switch says "a part"
+                if s["arms"][a].get("tool") == "pneumatic":
+                    return True
+                return abs(s["arms"][a]["gripper"]["width"] - w) <= 0.01
             holders = [a for a in ARMS if a not in claimed and near(a) and
-                       (self._sucking(s, a) or (self._holding(s, a) and abs(s["arms"][a]["gripper"]["width"] - w) <= 0.01))]
+                       (self._sucking(s, a) or (self._holding(s, a) and fits(a)))]
             if len(holders) == 2 and any(self._sucking(s, a) for a in holders):
                 holders = [a for a in holders if a in mine] or holders[:1]      # one cup holds one part
             hint = at(place) or at(tok.get("last_place") or "")
@@ -966,8 +993,8 @@ class Supervisor:
           sensor OFF, ledger has a part -> it vanished: the token goes stale and is reconciled (maybe unverified)
           ledger HELD, gripper empty    -> dropped while idle: same
         A disagreement must last 1 s (sensor delay and flicker) before the ledger changes."""
-        if self.mode != AUTO:
-            self._disagree = {}
+        if self.mode != AUTO or any(f.state == F.RECOVERY for f in self.fsm.values()):
+            self._disagree = {}                     # a recovery re-verifies everything when it ends
             return
         if not hasattr(self, "_disagree"):
             self._disagree = {}
@@ -1185,7 +1212,8 @@ class Supervisor:
                 "sensors": None if s is None else {a: {"status": v["status"], "width_mm": round(v["gripper"]["width"] * 1000, 1),
                                                          "squeeze_n": v["gripper"]["squeeze_n"], "load_kg": v["load_kg"],
                                                          "soft": v.get("soft_float"), "tcp": v["tcp"]["world"]["pos"],
-                                                         "vacuum": v.get("vacuum")}
+                                                         "vacuum": v.get("vacuum"), "tool": v.get("tool"),
+                                                         "ri": ((v.get("signals") or {}).get("RI"))}
                                                      for a, v in s["arms"].items()},
                 "metrics": {"accepted": self.metrics["accepted"], "rejected": dict(self.metrics["rejected"]),
                             "runs_ok": self.metrics["runs_ok"], "runs_failed": dict(self.metrics["runs_failed"]),

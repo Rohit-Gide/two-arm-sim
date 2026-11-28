@@ -87,8 +87,9 @@ dry-run is 2–90 ms (Python). End-to-end reaction is bounded by HTTP polling (s
 
 ## Tools (step 2) and the viewer (step 4)
 
-Every scene starts with its own tools fitted (default: jaws/jaws; S3: vacuum/vacuum; S4: jaws/dispenser) and a rack
-per arm. S2 now runs as the architecture document has it: a suction pick is refused (`TOOL_NOT_FITTED`), arm A changes
+Every scene starts with its own tools fitted (default: pneumatic/pneumatic; S3: vacuum/vacuum; S4: pneumatic/dispenser)
+and a rack per arm; the servo jaws and the combined tool stay available as configurations. Pneumatic jaws are driven
+and verified through FANUC-style signals (RO/RI/AO, step 3), servo jaws by width and force. S2 now runs as the architecture document has it: a suction pick is refused (`TOOL_NOT_FITTED`), arm A changes
 to the vacuum tool at its rack, then the hand-over runs. With discrete tools S3 sorted 8 of 8 in its nominal run (no
 jaws to clip a neighbouring part). Offline proofs with tools as tokens: S2 1,077 states, S1 316, S3 2,260, S4 1,088.
 The plain simulator viewer and the supervisor page show the same world (fitted tools, racks, cabinets, fence, stack
@@ -98,7 +99,7 @@ light, tray handle, bead); the supervisor page adds only its own information.
 
 | scenario | outcome |
 |---|---|
-| `s3` (0.06 m/s, a part every 5 s, 8 parts; 3 runs) | 5–6 sorted, 2–3 missed and followed into the catch bin, 0 wrong bins, 0 failed skills; tracking error vs ground truth 2.8–3.2 mm mean, ~5 mm p95 |
+| `s3` (0.06 m/s, a part every 5 s, 8 parts; many runs) | 3–8 sorted (typically 5–7), the rest missed and followed into the catch bin, 0 wrong bins, 0 desyncs; tracking error vs ground truth 2.7–3.2 mm mean, ~5 mm p95. The spread is the shared belt zone's throughput: one arm at the belt at a time |
 | `f_s3_rush` (0.15 m/s, every 2 s) | 6 sorted, 2 missed; 4 intercepts refused as no longer feasible (`INTERCEPT_INFEASIBLE`); 0 failed skills |
 | `s4` | 4 seams of 0.338 m (1.35 m bead), A interlocked while B seals (`NOT_ENABLED`), a 5th index refused (`ALL_SIDES_DONE`), tray placed out sealed |
 | `f_s4_pressure_drop` | supply drops mid-seam → `PROCESS_PAUSE`, seam back to to-do with its progress, A keeps holding → B recovered → the seam resumes there; bead total 1.351 m, same as nominal |

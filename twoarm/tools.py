@@ -2,9 +2,20 @@
 
 Each arm carries a tool-changer master on its flange (the grey block every gripper hangs from). A TOOL is fitted to it:
 
-  jaws        pneumatic parallel jaws -- the given simulator's original gripper
+  pneumatic   pneumatic parallel jaws: open/close valves, force set by air pressure, sensed by switches only
+              (open, closed-empty, part gripped). The jaws of the scenes' default tooling
+  jaws        servo (electric) parallel jaws: commanded width and force, measured width -- the given simulator's
+              original gripper, kept as a configuration (SCHUNK EGP/EGK, Zimmer GEP, Robotiq 2F class)
   vacuum      a suction cup on a pneumatic slide (no jaws)
   dispenser   a sealant nozzle on the slide (no jaws)
+  combo       servo jaws + the suction cup on its slide: step 3a's combined tool, kept as a configuration
+
+FANUC-style I/O image per arm (GET /api/io -> signals; POST /api/arm/{arm}/io writes outputs). Only the signals the
+fitted tool has are live:
+  RO[1] jaws close   RO[2] jaws open   RO[3] vacuum on   RO[5] slide out   RO[6] dispense on
+  RI[1] jaws open    RI[2] jaws closed (empty)   RI[3] part gripped   RI[4] vacuum OK (<= -0.5 bar)
+  RI[5] slide out    RI[6] slide in    RI[7] tool locked    RI[8] dispense pressure OK (>= 3 bar)
+  AI[1] vacuum bar   AI[2] dispense line bar   AO[1] grip pressure bar (pneumatic: force = 500 N at 6 bar)
 
 Only the fitted tool collides, holds and is drawn; a command the fitted tool cannot do is refused (409). Every arm has a
 rack beside its base with sensed slots. A tool is released into an empty slot or locked from a full one only with the
@@ -22,10 +33,18 @@ from . import robot as R
 from . import scene as S
 
 TOOLS = {
-    "jaws": dict(jaws=True, cup=False, nozzle=False, label="pneumatic parallel jaws"),
-    "vacuum": dict(jaws=False, cup=True, nozzle=False, label="suction cup on a slide"),
-    "dispenser": dict(jaws=False, cup=False, nozzle=True, label="sealant nozzle on a slide"),
+    "pneumatic": dict(jaws=True, cup=False, nozzle=False, proportional=False, sensing="switches",
+                      label="pneumatic parallel jaws (valves, switches)"),
+    "jaws": dict(jaws=True, cup=False, nozzle=False, proportional=True, sensing="width",
+                 label="servo parallel jaws (width and force control, measured width)"),
+    "vacuum": dict(jaws=False, cup=True, nozzle=False, proportional=False, sensing="pressure",
+                   label="suction cup on a slide"),
+    "dispenser": dict(jaws=False, cup=False, nozzle=True, proportional=False, sensing="pressure",
+                      label="sealant nozzle on a slide"),
+    "combo": dict(jaws=True, cup=True, nozzle=False, proportional=True, sensing="width",
+                  label="servo jaws + suction cup on a slide (step 3a's combined tool)"),
 }
+GRIP_BAR_FULL = 6.0                 # pneumatic: full force (500 N) at 6 bar
 DOCK_TOL = 0.015                 # m: how close the tcp must be to a slot's dock pose to release or lock
 
 
@@ -47,6 +66,10 @@ class Tooling:
     def _tooling_reset(self):
         cfg = S.TOOLING
         self.fitted = dict(cfg["fitted"])
+        self.ro = {p: {} for p in S.ARMS}                         # last written robot outputs (the I/O image)
+        self.ri3 = {p: False for p in S.ARMS}                     # part-gripped input, debounced and latched
+        self.ri3_still = {p: 0.0 for p in S.ARMS}
+        self.ao = {p: {"AO[1]": GRIP_BAR_FULL} for p in S.ARMS}
         self.slots = {}
         for rack, r in cfg["racks"].items():
             for i in range(len(r["slots"])):
@@ -132,8 +155,73 @@ class Tooling:
         self.fitted[arm] = tool
         self._apply_tool(arm)
 
+    # ---------------------------------------------------------------- FANUC-style I/O
+    def _tooling_step(self, dt):
+        """Part-gripped input RI[3], as a PLC derives it from the jaw switches: on once the closing jaws have stood
+        still between the stops for 0.1 s; off at a stop or when the jaws are told to open. Arm motion does not
+        flicker it."""
+        for p, a in self.arms.items():
+            closing = a.grip_cmd < 0.05 and not any(k == "grip" for _, k, _ in a.pending)
+            between = 0.005 < a.grip < 0.095
+            if not closing or not between:
+                self.ri3[p], self.ri3_still[p] = False, 0.0
+                continue
+            self.ri3_still[p] = self.ri3_still[p] + dt if abs(a.grip_vel) < 0.01 else 0.0
+            if self.ri3_still[p] >= 0.1:
+                self.ri3[p] = True
+
+    def signals(self, p):
+        t, a = self.fitted.get(p), self.arms[p]
+        cup = float(self.d.qpos[self.CQ[p]])
+        ri = {f"RI[{i}]": False for i in range(1, 9)}
+        if can(t, "jaws"):
+            ri["RI[1]"] = a.grip >= 0.095
+            ri["RI[2]"] = a.grip <= 0.003
+            ri["RI[3]"] = self.ri3[p]                                       # stopped on something between the stops
+        if can(t, "cup") or can(t, "nozzle"):
+            ri["RI[5]"] = cup > 0.9 * S.CUP["travel"]
+            ri["RI[6]"] = cup < 0.005
+        if can(t, "cup"):
+            ri["RI[4]"] = a.vac_meas <= -0.5
+        if can(t, "nozzle") and hasattr(self, "disp"):
+            ri["RI[8]"] = self.disp[p]["meas"] >= 3.0
+        ri["RI[7]"] = t is not None
+        ai = {"AI[1]": round(a.vac_meas, 3) if can(t, "cup") else None,
+              "AI[2]": round(self.disp[p]["meas"], 3) if can(t, "nozzle") and hasattr(self, "disp") else None}
+        return {"RO": {k: bool(v) for k, v in sorted(self.ro[p].items())}, "RI": ri, "AI": ai, "AO": dict(self.ao[p])}
+
+    def set_io(self, arm, values):
+        """Write robot outputs, as a TP program's RO[n]=ON / AO[n]=v would. Each acts through the same valves."""
+        from .sim import SimError
+        a = self._arm(arm)
+        done = {}
+        for port, v in values.items():
+            if port == "AO[1]":
+                self.ao[arm]["AO[1]"] = float(np.clip(v, 0.0, GRIP_BAR_FULL))
+            elif port in ("RO[1]", "RO[2]"):
+                self._require(arm, "jaws")
+                self.ro[arm][port] = bool(v)
+                if bool(v):
+                    self.ro[arm]["RO[2]" if port == "RO[1]" else "RO[1]"] = False
+                    f = 500.0 * self.ao[arm]["AO[1]"] / GRIP_BAR_FULL
+                    self.gripper(arm, action="close" if port == "RO[1]" else "open", force=max(1.0, f))
+            elif port == "RO[3]":
+                self.ro[arm][port] = bool(v)
+                self.vacuum(arm, "on" if v else "off")
+            elif port == "RO[5]":
+                self.ro[arm][port] = bool(v)
+                self.vacuum(arm, "extend" if v else "retract")
+            elif port == "RO[6]":
+                self.ro[arm][port] = bool(v)
+                self.dispense(arm, "on" if v else "off")
+            else:
+                raise SimError(400, "bad_port", f"writable ports: RO[1] RO[2] RO[3] RO[5] RO[6] AO[1]; not {port}")
+            done[port] = v
+        return {"ok": True, "set": done, "signals": self.signals(arm)}
+
     def _tooling_io(self, out):
         out["tooling"] = {**out.get("tooling", {}), "fitted": dict(self.fitted), "slots": dict(self.slots),
                           "docks": {s: [round(v, 4) for v in self.dock_pose(s)] for s in self.slots},
                           "catalog": TOOLS}
+        out["signals"] = {p: self.signals(p) for p in S.ARMS}
         return out

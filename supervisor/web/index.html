@@ -187,7 +187,8 @@ function drawLogs(st) {
   const io = st.vio, s = st.sensors || {};
   $("#io").innerHTML = `<div>presence (${io.virtual ? "VIRTUAL, " + io.delay_s * 1000 + " ms delay" : "simulator sensors"}${io.dropout ? ", dropout " + io.dropout : ""}): ` +
     Object.entries(io.read).map(([k, v]) => `<span class="${v ? "ok" : "dim"}">${k}:${v ? "ON" : "off"}${k in io.forced ? "(stuck)" : ""}</span>`).join("  ") + `</div>` +
-    Object.entries(s).map(([a, v]) => `<div>${a.toUpperCase()}: ${v.status} · jaws ${v.width_mm} mm · squeeze ${v.squeeze_n} N · wrist ${v.load_kg} kg${v.soft ? " · soft " + v.soft : ""}` +
+    Object.entries(s).map(([a, v]) => `<div>${a.toUpperCase()}: <b>${esc(v.tool || "?")}</b> · ${v.status} · jaws ${v.width_mm} mm · squeeze ${v.squeeze_n} N · wrist ${v.load_kg} kg${v.soft ? " · soft " + v.soft : ""}` +
+      (v.ri ? ` · <span class="mono">${Object.entries(v.ri).filter(([k, on]) => on).map(([k]) => k).join(" ") || "RI off"}</span>` : "") +
       (v.vacuum ? ` · cup ${v.vacuum.cup_extended ? "out" : v.vacuum.cup_retracted ? "in" : "moving"} · vacuum ${v.vacuum.on ? "ON" : "off"} <span class="${v.vacuum.pressure_bar <= -0.4 ? "ok" : ""}">${v.vacuum.pressure_bar} bar</span>` : "") + `</div>`).join("") +
     (io.sim_io && (Object.keys(io.sim_io.presence_stuck || {}).length || Object.keys(io.sim_io.vacuum_leak || {}).length) ? `<div class="warn">injected in the simulator: ${esc(JSON.stringify(io.sim_io))}</div>` : "");
 }

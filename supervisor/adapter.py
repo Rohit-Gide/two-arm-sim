@@ -78,8 +78,13 @@ class SimAdapter:
         parts = path.strip("/").split("/")
         arm = parts[2] if len(parts) > 3 and parts[1] == "arm" else None
         verb = parts[-1]
+        # outputs written as signals cause the events of the actions they drive
+        port_event = {"RO[1]": "gripper", "RO[2]": "gripper", "RO[3]": "vacuum", "RO[5]": "vacuum", "RO[6]": "dispense"}
+        caused = [port_event[p] for p in (body.get("set") or {}) if p in port_event] if verb == "io" and arm else []
         with self.lock:
             self.inflight += 1
+            for ev in caused:
+                self.expected[(arm, ev)] += 1
             if verb in ("gripper", "payload", "soft_float", "stop", "vacuum", "dispense", "tool") and arm:
                 self.expected[(arm, verb)] += 1
             elif verb in ("inject", "conveyor"):
@@ -95,6 +100,8 @@ class SimAdapter:
             out = self._req("POST", path, body)
         except SimRefused:
             with self.lock:                                     # refused: nothing happened, nothing to expect
+                for ev in caused:
+                    self.expected[(arm, ev)] -= 1
                 if verb in ("gripper", "payload", "soft_float", "vacuum", "dispense", "tool") and arm:
                     self.expected[(arm, verb)] -= 1
                 elif verb in ("inject", "conveyor"):
@@ -252,6 +259,8 @@ class SimAdapter:
                 v["process"] = io["dispense"].get(p)
             if io and (io.get("tooling") or {}).get("fitted") is not None:
                 v["tool"] = io["tooling"]["fitted"].get(p)       # the tool-ID sensor
+            if io and io.get("signals"):
+                v["signals"] = io["signals"].get(p)               # the FANUC-style I/O image (RO/RI/AI/AO)
             if io:
                 vac = io["vacuum"][p]
                 v["vacuum"] = {"on": vac["vacuum_on"], "pressure_bar": vac["pressure_bar"],

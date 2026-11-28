@@ -32,7 +32,7 @@ import numpy as np
 from . import dynamics as D
 from . import robot as R
 from .devices import Devices
-from .tools import Tooling
+from .tools import TOOLS, Tooling, can
 from .reality import Reality
 from . import scene as S
 
@@ -458,6 +458,7 @@ class Sim(Devices, Tooling):
         self._read()
         self._vacuum()
         self._devices_post()
+        self._tooling_step(DT)
         for a in self.arms.values():
             if a.fault:
                 continue
@@ -500,6 +501,8 @@ class Sim(Devices, Tooling):
                     width, f = args
                     self.m.actuator_forcerange[self.FA[p]] = [-f, f]
                     a.grip_cmd = width
+                    if not TOOLS[self.fitted.get(p) or "jaws"]["proportional"]:
+                        a.grip_ctrl = a.grip                     # a cylinder moves from where the jaws are
                 elif kind == "cup":
                     a.cup_out = args
                 elif kind == "vac":
@@ -548,7 +551,7 @@ class Sim(Devices, Tooling):
                     why = f"peeled: {mom:.1f} N.m > {cap * cfg['peel_arm']:.1f} N.m"
                 if why:
                     d.eq_active[self.WELD[(p, a.sucked)]] = 0
-                    if self.fitted.get(p) in ("vacuum", "dispenser"):     # the slide's contact back, if it is fitted
+                    if can(self.fitted.get(p), "cup") or can(self.fitted.get(p), "nozzle"):   # slide contact back, if fitted
                         m.geom_contype[self.cup_gid[p]], m.geom_conaffinity[self.cup_gid[p]] = self.cup_con[p]
                     self._log(p, "suction_lost", {"part": a.sucked, "why": why})     # truth, like grasp/release
                     a.sucked = None
@@ -647,7 +650,7 @@ class Sim(Devices, Tooling):
                 raise SimError(400, "bad_vacuum", 'action must be "extend", "retract", "on" or "off"')
             if action in ("on", "off"):
                 self._require(arm, "cup")
-            elif not (self.fitted.get(arm) in ("vacuum", "dispenser")):
+            elif not (can(self.fitted.get(arm), "cup") or can(self.fitted.get(arm), "nozzle")):
                 raise SimError(409, "no_slide", f"arm {arm} has no slide tool fitted (tool: {self.fitted.get(arm) or 'none'})")
             kind, val = ("cup", action == "extend") if action in ("extend", "retract") else ("vac", action == "on")
             lag = self._valve(a, kind, val)
@@ -989,6 +992,11 @@ class Sim(Devices, Tooling):
                 width = 0.0
             if width is None:
                 raise SimError(400, "bad_gripper", 'give "width" in metres, or "action": "open" | "close"')
+            tool = self.fitted.get(arm)
+            if not TOOLS[tool]["proportional"] and width not in (0.0, 0.10):
+                raise SimError(409, "no_proportional", f"arm {arm}'s {tool} jaws only open or close (no width control)")
+            if action in ("open", "close"):                         # keep the I/O image in step with the command
+                self.ro[arm]["RO[1]"], self.ro[arm]["RO[2]"] = action == "close", action == "open"
             full = self.dyn["gripper"]["grip_force"]
             if force is not None:
                 a.grip_force = float(np.clip(force, 1.0, full))

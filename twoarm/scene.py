@@ -72,9 +72,9 @@ PARTS = {
 #: (extension) the active scene and its devices; twoarm.scenes.use(name) switches them. Defaults = the given cell.
 SCENE = "default"
 #: (extension) which tool each arm starts with and what each rack slot holds (twoarm/tools.py; per scene in scenes.py)
-TOOLING = {"fitted": {"a": "jaws", "b": "jaws"},
-           "racks": {"rack_a": dict(slots=["vacuum", None, None], pitch=0.27, dock_dz=0.10),
-                     "rack_b": dict(slots=["vacuum", None, None], pitch=0.27, dock_dz=0.10)}}
+TOOLING = {"fitted": {"a": "pneumatic", "b": "pneumatic"},
+           "racks": {"rack_a": dict(slots=["vacuum", "jaws", None], pitch=0.27, dock_dz=0.10),
+                     "rack_b": dict(slots=["vacuum", "combo", None], pitch=0.27, dock_dz=0.10)}}
 SENSORS = {f: {"top": f} for f in FIXTURES}       # presence sensors: on a fixture's top, or a region (part centre in it)
 CONVEYOR = None
 CAMERA = None

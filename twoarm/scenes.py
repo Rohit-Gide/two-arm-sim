@@ -66,7 +66,7 @@ def _s3():
     camera = dict(fov=[-0.22, 0.22, -1.3, 1.3, BELT_TOP - 0.01, BELT_TOP + 0.2], period_s=0.1, latency_s=0.12,
                   pos_sigma_m=0.002, yaw_sigma_deg=1.0, miss_p=0.03)
     return dict(fixtures=fixtures, parts=parts, sensors=sensors, conveyor=conveyor, camera=camera, process=None,
-                tooling=_tooling("vacuum", "vacuum", [None, "jaws", None], [None, "jaws", None]))
+                tooling=_tooling("vacuum", "vacuum", ["pneumatic", None, None], ["pneumatic", None, None]))
 
 
 def _s4():
@@ -79,7 +79,7 @@ def _s4():
     process = dict(arm="b", part="tray", supply_bar=4.0, min_bar=3.0, tau_s=0.15, standoff=(0.002, 0.012),
                    bead_step_m=0.003)
     return dict(fixtures=fixtures, parts=parts, sensors=None, conveyor=None, camera=None, process=process,
-                tooling=_tooling("jaws", "dispenser", ["vacuum", None, None], [None, "jaws", None]))
+                tooling=_tooling("pneumatic", "dispenser", ["vacuum", None, None], ["pneumatic", None, None]))
 
 
 SCENES = {"default": lambda: dict(fixtures=copy.deepcopy(DEFAULT["fixtures"]), parts=copy.deepcopy(DEFAULT["parts"]),

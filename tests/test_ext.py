@@ -115,13 +115,13 @@ def test_valve_lag_delays_the_jaws_and_noise_moves_the_readings():
 
 def test_a_tool_change_at_the_rack(api):
     docks = io(api)["tooling"]["docks"]
-    status, r = api.handle("POST", "/api/arm/a/tool", {"action": "release", "slot": "rack_a/1"})
+    status, r = api.handle("POST", "/api/arm/a/tool", {"action": "release", "slot": "rack_a/2"})
     assert status == 409 and r["error"] == "not_docked"
-    d1, d0 = docks["rack_a/1"], docks["rack_a/0"]
+    d1, d0 = docks["rack_a/2"], docks["rack_a/0"]
     ok(api, "/api/arm/a/move_pose", pos=[d1[0], d1[1], d1[2] + 0.15], tool_down=0, wait=True)
     ok(api, "/api/arm/a/move_line", pos=d1, tool_down=0, speed=0.1, wait=True)
-    ok(api, "/api/arm/a/tool", action="release", slot="rack_a/1", wait=True)
-    assert io(api)["tooling"]["fitted"]["a"] is None and io(api)["tooling"]["slots"]["rack_a/1"] == "jaws"
+    ok(api, "/api/arm/a/tool", action="release", slot="rack_a/2", wait=True)
+    assert io(api)["tooling"]["fitted"]["a"] is None and io(api)["tooling"]["slots"]["rack_a/2"] == "pneumatic"
     assert api.handle("POST", "/api/arm/a/gripper", {"action": "close"})[1]["error"] == "no_jaws"
     ok(api, "/api/arm/a/move_line", pos=[d0[0], d0[1], d0[2] + 0.15], tool_down=0, speed=0.2, wait=True)
     ok(api, "/api/arm/a/move_line", pos=d0, tool_down=0, speed=0.1, wait=True)
@@ -133,5 +133,29 @@ def test_a_tool_change_at_the_rack(api):
 def test_an_ideal_world_has_no_lag_and_no_noise(api):
     r = ok(api, "/api/arm/a/gripper", action="close")
     assert api.state()["arms"]["a"]["gripper"]["target"] == 0.0 and r["duration"] == pytest.approx(0.1 / 0.15, abs=0.01)
-    assert io(api)["vacuum"]["a"]["pressure_bar"] == 0.0 and io(api)["tooling"]["fitted"] == {"a": "jaws", "b": "jaws"}
+    assert io(api)["vacuum"]["a"]["pressure_bar"] == 0.0 and io(api)["tooling"]["fitted"] == {"a": "pneumatic", "b": "pneumatic"}
     assert np.isclose(api.state()["arms"]["a"]["wrist"]["force"][0], 0.0, atol=0.05)
+
+
+def test_pneumatic_jaws_through_fanuc_style_signals(api):
+    sig = lambda: io(api)["signals"]["a"]
+    assert sig()["RI"]["RI[1]"] and not sig()["RI"]["RI[3]"]                 # open, nothing gripped
+    status, r = api.handle("POST", "/api/arm/a/gripper", {"width": 0.06})
+    assert status == 409 and r["error"] == "no_proportional"                # on/off valves: no width control
+    ok(api, "/api/arm/a/move_pose", pos=[-1.10, 1.0, 0.95], tool_down=0, wait=True)
+    ok(api, "/api/arm/a/move_line", pos=[-1.10, 1.0, 0.775], wait=True)
+    ok(api, "/api/arm/a/io", set={"AO[1]": 6.0, "RO[1]": True})             # close at full pressure
+    ok(api, "/api/wait")
+    s = sig()
+    assert s["RO"]["RO[1]"] and s["RI"]["RI[3]"] and not s["RI"]["RI[2]"] and not s["RI"]["RI[1]"]
+    assert api.state()["parts"]["bar"]["held_by"] == ["a"]
+    ok(api, "/api/arm/a/io", set={"RO[2]": True})                           # open
+    ok(api, "/api/wait")
+    assert sig()["RI"]["RI[1]"] and not sig()["RI"]["RI[3]"]
+
+
+def test_the_combined_tool_is_still_a_configuration(api):
+    fit(api, "a", "combo")
+    ok(api, "/api/arm/a/gripper", width=0.06)                               # servo jaws: width control
+    ok(api, "/api/arm/a/vacuum", action="extend", wait=True)                # and the cup on its slide
+    assert io(api)["vacuum"]["a"]["cup_extended"]
