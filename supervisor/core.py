@@ -16,6 +16,7 @@ import time
 import traceback
 
 from . import fsm as F
+from . import goals as G
 from . import kin
 from . import skills as K
 from .adapter import SimAdapter, SimRefused, VirtualIO
@@ -23,6 +24,11 @@ from .petri import Arc, Net, Out, Transition
 from pathlib import Path
 
 from .recipes import ARMS, REGISTRY, WORLDS, _register_scenes
+
+STALE_S = 3.0               # sensor state older than this: nothing new starts, and the cell suspends (SENSORS_STALE).
+                            # The simulator (real-time physics on one machine) stalls up to about 1.5 s during S4's
+                            # seams; a real cell sets it (--stale-s) from the measured metrics["sensor_age_max_s"],
+                            # with the controller's own communication watchdog stopping the robot well below it
 
 _register_scenes()
 
@@ -56,14 +62,23 @@ class Supervisor:
         self._stop = threading.Event()
         self.external_reset = False
         self._persisted_n = -1
+        self.recovering = set()                            # arms a recovery thread is moving
+        self.goal = self.planner = None                    # the job, as a goal over the net (goals.py)
+        self._goal_spec, self._goal_reached = None, False
         self.adapter.wait_fresh(0, timeout=5.0)
         scene = (self.adapter.io() or {}).get("scene", "default")
-        recipe = recipe or {"default": "s2_handover", "s3_sort": "s3_sort", "s4_process": "s4_seal"}[scene]
+        recipe = recipe or f"cell:{scene}"                 # the scene's generated cell net (cellnet.py)
         world, src = self._read_ledger(scene)
+        if world is not None and self._saved_goal:           # the job that was running: it resumes with the ledger
+            self._goal_spec = self._saved_goal
         self.load(recipe, world=world, why=f"startup ({src})")
         threading.Thread(target=self._tick_loop, daemon=True).start()
 
     # ================================================================== setup
+    @property
+    def parks(self):
+        return getattr(self.recipe, "parks", None) or self.W.parks
+
     def now(self):
         return time.monotonic() - self.t0
 
@@ -71,11 +86,13 @@ class Supervisor:
         """Build the net for recipe `name` and put the WORLD into it: `world` is [(place, part token)] -- the last
         known ledger -- or None for the layout hint. Either way every part token starts STALE and is verified from
         sensors before anything may use it; nothing is ever assumed back to a reset state."""
+        io = self.adapter.io()
+        scene = (io or {}).get("scene", "default")
+        if name == "cell":
+            name = f"cell:{scene}"
         if name not in REGISTRY:
             raise KeyError(f"no recipe {name}; have {list(REGISTRY)}")
         r = REGISTRY[name]()
-        io = self.adapter.io()
-        scene = (io or {}).get("scene", "default")
         if r.scene != scene:
             raise ValueError(f"SCENE_MISMATCH: recipe {name} runs in scene {r.scene}; the simulator runs {scene}")
         with self.lk:
@@ -87,13 +104,19 @@ class Supervisor:
                 net.add_place(f"READY@{a}")
                 net.add_place(f"FAULT@{a}")
             net.add_place(UNVERIFIED)
+            carried = world is not None and any(t.get("kind") == "seam" for _, t in world)
             for place, tok in r.initial:
+                if carried and tok.get("kind") == "seam":      # the ledger's work orders, with their progress, win
+                    continue
                 net.put(place, tok)
             for st in self.W.stations:
                 net.add_place(f"PART@{st}")
                 net.add_place(f"FREE@{st}")
             hint = world if world is not None else self.W.nominal()
             for place, tok in hint:
+                if tok.get("kind") == "seam":                  # a work order: done or still to do (a running one: to do)
+                    net.put("SEAM_DONE" if place == "SEAM_DONE" else "SEAM_TODO", tok)
+                    continue
                 if tok.get("unknown"):
                     continue                                   # unknown objects are re-detected, not remembered
                 if self.W.dynamic and not place.startswith(("PART@", "HELD@")):
@@ -131,6 +154,102 @@ class Supervisor:
                 time.sleep(self.vio.delay_s / 4 + 0.01)
             self._reconcile_locked(why)
             self._tools_from_sensors(why)
+            if world is not None and why.startswith("startup"):
+                self._restart_zones()
+            if self._goal_spec:                                # the job carries over to the reloaded net
+                try:
+                    self._apply_goal(self._goal_spec, why, check=False)
+                except G.GoalError as e:
+                    self.emit("EVT_GOAL_DROPPED", goal=self._goal_spec.get("name"), reason=e.reason, detail=e.detail)
+                    self.goal = self.planner = self._goal_spec = None
+
+    def _restart_zones(self):
+        """After a restart the ledger does not say which zones were locked. An arm whose body is inside a zone now
+        gets that zone's lock (so the other arm cannot be sent in) and goes to FAULT: recovery takes it to its park,
+        outside every zone, and the zone watcher then frees the zone. Nothing is assumed free that is occupied."""
+        s = self.adapter.sensors()
+        if s is None:
+            return
+        inside = {a: {z for z, box in self.zones.items() if any(kin.in_box(p, box) for p in kin.points(a, s["arms"][a]["joints"]))}
+                  for a in ARMS}
+        for z in self.zones:
+            owners = "".join(a for a in ARMS if z in inside[a])
+            free = self.net.places.get(f"ZONE_{z}:free", [])
+            if not owners or not free:
+                continue
+            self.net.apply("RESTART_IN_ZONE", [(f"ZONE_{z}:free", free[0])],
+                           [(f"ZONE_{z}:{owners}", {"kind": "zone", "zone": z, "by": owners})], t_now=self.now())
+            for a in owners:
+                for tok in list(self.net.places.get(f"READY@{a}", [])):
+                    self.net.apply("RESTART_IN_ZONE", [(f"READY@{a}", tok)], [(f"FAULT@{a}", tok)], t_now=self.now())
+                self.fsm[a].force(F.FAULT, self.now(), f"restart: inside zone {z}")
+            self.emit("EVT_RESTART_IN_ZONE", zone=z, arms=owners,
+                      hint="recover these arms: recovery takes them to their park, then the zone is free")
+        self._check_inv(self.net.check_invariants(), "restart zones")
+
+    # ------------------------------------------------------------------ the job (a goal over the net)
+    def _apply_goal(self, spec, why, check=True):
+        g = G.Goal(spec, self.recipe, self.W)
+        planner = G.Planner(self.recipe, g)
+        orders = g.work_orders(self.net)
+        if check and g.parts:
+            snap, _ = planner.snapshot(self.net)
+            if snap is not None:
+                for place, tok in orders:
+                    snap.put(place, tok)
+                steps, info = planner.plan(snap)
+                if steps is None and info.get("exhausted"):
+                    raise G.GoalError("GOAL_UNREACHABLE", {"why": "no sequence of this net's skills reaches it from the "
+                                                                  "cell as it is", "searched_states": info["states"]})
+        for place, tok in orders:
+            self.net.put(place, tok)
+        if orders:
+            self.net.apply("WORK_ORDERS", [], [], t_now=self.now(), note=f"{len(orders)} process steps for {g.name}")
+        self.goal, self.planner, self._goal_spec = g, planner, spec
+        self._goal_reached = g.done(self.net)
+        self.emit("EVT_GOAL_SET", goal=g.name, why=why, work_orders=len(orders), done=self._goal_reached)
+
+    def set_goal(self, spec=None, job=None):
+        with self.lk:
+            if job:
+                jobs = G.JOBS.get(self.W.scene, {})
+                if job not in jobs:
+                    return {"ok": False, "reason": "BAD_GOAL", "detail": {"job": job, "jobs": list(jobs)}}
+                spec = G.job(self.W.scene, job)
+            if not spec:
+                return {"ok": False, "reason": "BAD_GOAL", "detail": "give job or goal"}
+            try:
+                self._apply_goal(spec, "set")
+            except G.GoalError as e:
+                return {"ok": False, "reason": e.reason, "detail": e.detail}
+            return {"ok": True, "goal": self.goal.status(self.net)}
+
+    def clear_goal(self):
+        with self.lk:
+            if self.goal:
+                todo = [("SEAM_TODO", t) for t in self.net.places.get("SEAM_TODO", []) if t.get("part") in self.goal.parts]
+                if todo:                                   # its work orders are withdrawn; done work stays recorded
+                    self.net.apply("WORK_ORDERS_WITHDRAWN", todo, [], t_now=self.now())
+                self.emit("EVT_GOAL_CLEARED", goal=self.goal.name)
+            self.goal = self.planner = self._goal_spec = None
+            return {"ok": True}
+
+    def plan(self):
+        """The planner's shortest sequence of skills from the cell as the ledger has it (running skills assumed to
+        finish, faulted arms assumed recovered)."""
+        t0 = time.perf_counter()
+        with self.lk:
+            if not self.goal:
+                return {"ok": False, "reason": "NO_GOAL"}
+            st = self.goal.status(self.net)
+            if self.goal.sort and not self.goal.parts:
+                return {"ok": True, "goal": st, "plan": G.rule_plan(self, self.goal), "kind": "rule"}
+            snap, why = self.planner.snapshot(self.net)
+            if snap is None:
+                return {"ok": True, "goal": st, "plan": None, "blocked": why}
+            steps, info = self.planner.plan(snap)
+        return {"ok": True, "goal": st, "plan": steps, "search": info, "ms": round((time.perf_counter() - t0) * 1000, 1),
+                **({"blocked": {"why": "GOAL_UNREACHABLE"}} if steps is None else {})}
 
     # ------------------------------------------------------------------ tools (capability tokens)
     def _tool_token(self, arm, tool, slot=None):
@@ -179,27 +298,32 @@ class Supervisor:
             if place.startswith("RUN:"):
                 place = tok.get("last_place") or UNVERIFIED
             out.append((place, copy.deepcopy(tok)))
+        for place, tok in self.net.find(lambda t: t.get("kind") == "seam"):
+            out.append(("SEAM_DONE" if place == "SEAM_DONE" else "SEAM_TODO", copy.deepcopy(tok)))
         return out
 
     def _read_ledger(self, scene="default"):
+        self._saved_goal = None
         try:
             d = json.loads(LEDGER_FILE.read_text())
             if d.get("scene", "default") != scene:
                 return None, f"saved ledger is for scene {d.get('scene', 'default')}: layout hint"
+            self._saved_goal = d.get("goal")
             return [(p, t) for p, t in d["tokens"]], f"ledger saved at {d.get('saved')}"
         except (OSError, ValueError, KeyError):
             return None, "no saved ledger: layout hint"
 
     def _persist(self):
         """Write the world ledger whenever the net has changed, so a restart resumes from it, not from a guess."""
-        if self.net._tn == self._persisted_n:
+        mark = (self.net._tn, (self._goal_spec or {}).get("name"))
+        if mark == self._persisted_n:
             return
-        self._persisted_n = self.net._tn
+        self._persisted_n = mark
         try:
             LEDGER_FILE.parent.mkdir(exist_ok=True)
             tmp = LEDGER_FILE.with_suffix(".tmp")
             tmp.write_text(json.dumps({"saved": time.strftime("%Y-%m-%d %H:%M:%S"), "recipe": self.recipe.name,
-                                       "scene": self.W.scene,
+                                       "scene": self.W.scene, "goal": self._goal_spec,
                                        "tokens": self._world_tokens()}, default=str, indent=1))
             tmp.replace(LEDGER_FILE)
         except OSError as e:
@@ -260,6 +384,12 @@ class Supervisor:
     def s3_predict(self, pid, ahead=0.0):
         from . import recipes_s3
         return recipes_s3.predict(self, pid, ahead)
+
+    def belt_cfg(self, key):
+        """A conveyor setting (window, stage): the loaded recipe's own (the cell net derives them from reach), else
+        the scene's (the hand-written S3 recipe)."""
+        own = (getattr(self.recipe, "belt", None) or {}).get(key)
+        return own if own is not None else self.W.extra[key]
 
     def process_min_bar(self):
         return 3.0
@@ -395,10 +525,20 @@ class Supervisor:
             bad = st.check(self, vars_, params)
             if bad:
                 return {"ok": False, "reason": bad[0], "detail": bad[1]}
+        if self.goal and st.skill not in G.MOVING:          # the job: its guards, then the dead-end look-ahead
+            bad = self.goal.guard(self.net, st, vars_)
+            if not bad:
+                resolved = {**params, **({"part": p["part"]} if p else {})}
+                bad = self.planner.lookahead(self.net, st, resolved)
+            if bad:
+                return {"ok": False, "reason": bad[0], "detail": bad[1]}
         steps = st.steps(vars_, {**params, "_sup": self})      # recipe step builders may read live state
         sens = self.adapter.sensors()
         if sens is None:
             return {"ok": False, "reason": "NO_SENSORS", "detail": "no state from the cell yet"}
+        if self.adapter.age() > STALE_S or self.adapter.io_age() > STALE_S:
+            return {"ok": False, "reason": "NO_SENSORS", "detail": {"state_age_s": round(self.adapter.age(), 2),
+                                                                   "io_age_s": round(self.adapter.io_age(), 2)}}
         q_now = {a: sens["arms"][a]["joints_cmd"] for a in ARMS}
         granted = {o.token["zone"] for o in st.grants if o.token and o.token.get("kind") == "zone"}
         allowed = {a: self._zones_held(a) | (granted if a in arms else set()) for a in ARMS}
@@ -467,8 +607,7 @@ class Supervisor:
 
     def _finish_ok(self, run, res):
         with self.lk:
-            if self.mode != AUTO:                           # suspended at the very end: treat as not completed
-                pass
+            suspended = self.mode != AUTO
             tok = self._run_token(run)
             if tok is None:
                 return
@@ -476,6 +615,12 @@ class Supervisor:
             if run.st.update:
                 for var, upd in run.st.update(vars_, res, run.params).items():
                     vars_[var] = {**vars_[var], **upd, "t": round(self.now(), 3)}
+            if suspended:                                   # suspended at the very end (a bypass, a gap): the
+                for v in vars_.values():                    # skill finished, but nothing it moved is vouched for:
+                    if isinstance(v, dict) and v.get("kind") == "part":     # resume reconciles it from sensors
+                        v["status"] = "stale"
+            if self.goal:
+                self.goal.note(run.st, vars_)
             ok, info = self.net.fire(run.st.name + ":ok", {"run_id": run.id}, t_now=self.now(), prebound=vars_,
                                      note="EVT_SKILL_COMPLETE")
             if not ok:
@@ -490,6 +635,9 @@ class Supervisor:
                 self.fsm[a].skill = self.fsm[a].run = None
             self.emit("EVT_SKILL_COMPLETE", run=run.id, transition=run.st.name, evidence=res.get("evidence"))
             self.runs.pop(run.id, None)
+            if self.goal and not self._goal_reached and self.goal.done(self.net):
+                self._goal_reached = True
+                self.emit("EVT_GOAL_REACHED", goal=self.goal.name)
 
     def _finish_fail(self, run, code, detail):
         self._stop_arms(run.arms, code)                     # whatever the arm was doing, it stops (policy above)
@@ -601,9 +749,17 @@ class Supervisor:
                 return {"ok": False, "reason": "SUPERVISOR_SUSPENDED", "detail": "resume first"}
             for a in arms:
                 self.fsm[a].force(F.RECOVERY, self.now(), "operator recover")
+            self.recovering |= set(arms)
             self.emit("EVT_RECOVERY_STARTED", arms=arms)
         threading.Thread(target=self._recover, args=(arms,), daemon=True).start()
         return {"ok": True, "arms": arms}
+
+    def _rcmd(self, path, **body):
+        """A recovery command: refused once the cell is suspended (a suspend stops the arms; recovery must not start
+        them again). The recovery then fails and the arms stay in FAULT."""
+        if self.mode != AUTO:
+            raise K.SkillFail("SUSPENDED_DURING_RECOVERY", {"command": path, "suspend": self.suspend_reason})
+        return self.adapter.cmd(path, **body)
 
     def _holding(self, s, a):
         """Jaws on something, or the cup holding a vacuum (the sensors, not the ledger). Pneumatic jaws report it only
@@ -627,20 +783,20 @@ class Supervisor:
         for a in arms:                                    # a cup without a real vacuum lets go first; wait for the drop
             v = s["arms"][a].get("vacuum") or {}
             if v.get("on") and not self._sucking(s, a) and s["arms"][a].get("tool") == "vacuum":
-                ad.cmd(f"/api/arm/{a}/vacuum", action="off")
+                self._rcmd(f"/api/arm/{a}/vacuum", action="off")
         time.sleep(0.8)
         s = ad.sensors()
         both = [a for a in ARMS if self._holding(s, a) and not self._sucking(s, a)]
         if len(both) == 2 and not s["arms"]["b"].get("soft_float"):
-            ad.cmd("/api/arm/b/soft_float", enabled=True, stiffness=0.1)    # one part, two arms: the follower yields
+            self._rcmd("/api/arm/b/soft_float", enabled=True, stiffness=0.1)    # one part, two arms: the follower yields
             self.emit("EVT_RECOVERY_STEP", step="follower B to soft float before the fault reset")
         for a in arms:
             if not self._holding(s, a) and s["arms"][a]["payload_declared_kg"]:
-                ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
+                self._rcmd(f"/api/arm/{a}/payload", mass=0.0)
         for attempt in range(3):
             for a in arms:
                 if ad.sensors()["arms"][a].get("fault"):
-                    ad.cmd(f"/api/arm/{a}/reset_fault")
+                    self._rcmd(f"/api/arm/{a}/reset_fault")
             time.sleep(0.5)
             s = ad.sensors()
             still = {a: s["arms"][a]["fault"] for a in arms if s["arms"][a].get("fault")}
@@ -665,8 +821,8 @@ class Supervisor:
             for a in arms:                            # jaws closed on a part that still rests on the station below:
                 st = self._supported_station(s, a) if s["arms"][a].get("tool") in ("pneumatic", "jaws", "combo") else None
                 if st and self._holding(s, a) and not self._sucking(s, a):      # let go, it stays where it lies
-                    ad.cmd(f"/api/arm/{a}/gripper", action="open")
-                    ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
+                    self._rcmd(f"/api/arm/{a}/gripper", action="open")
+                    self._rcmd(f"/api/arm/{a}/payload", mass=0.0)
                     self.emit("EVT_RECOVERY_STEP", step=f"arm {a} opens: the part rests on {st}")
                     time.sleep(0.8)
                     s = ad.sensors()
@@ -674,15 +830,15 @@ class Supervisor:
             for a in free:
                 tool = s["arms"][a].get("tool", "jaws")
                 if tool in ("jaws", "pneumatic", "combo"):
-                    ad.cmd(f"/api/arm/{a}/gripper", action="open")
+                    self._rcmd(f"/api/arm/{a}/gripper", action="open")
                 if tool == "vacuum" and (s["arms"][a].get("vacuum") or {}).get("on"):
-                    ad.cmd(f"/api/arm/{a}/vacuum", action="off")
-                ad.cmd(f"/api/arm/{a}/payload", mass=0.0)
+                    self._rcmd(f"/api/arm/{a}/vacuum", action="off")
+                self._rcmd(f"/api/arm/{a}/payload", mass=0.0)
                 if s["arms"][a].get("soft_float"):
-                    ad.cmd(f"/api/arm/{a}/soft_float", enabled=False)
+                    self._rcmd(f"/api/arm/{a}/soft_float", enabled=False)
                 tcp = s["arms"][a]["tcp"]["world"]["pos"]
                 steps = [("line", a, [tcp[0], tcp[1], max(tcp[2], min(K.TRANSIT_Z, tcp[2] + 0.15))], 0.0, 0.2),
-                         ("pose", a, self.W.parks[a], 0.0, 0.4)]
+                         ("pose", a, self.parks[a], 0.0, 0.4)]
                 with self.lk:
                     allowed = {x: self._zones_held(x) for x in ARMS}
                 for step in steps:
@@ -690,7 +846,7 @@ class Supervisor:
                     if K.dry_run([step], {a: sn["arms"][a]["joints_cmd"]}, self.zones, allowed):
                         raise K.SkillFail("RECOVERY_PATH_BLOCKED", {"arm": a, "step": step[0]})
                     try:
-                        r = ad.cmd(f"/api/arm/{a}/move_{'line' if step[0] == 'line' else 'pose'}",
+                        r = self._rcmd(f"/api/arm/{a}/move_{'line' if step[0] == 'line' else 'pose'}",
                                    pos=step[2], tool_down=0.0, speed=step[4])
                     except SimRefused as e:
                         if step[0] == "line":
@@ -734,6 +890,9 @@ class Supervisor:
                 for a in arms:
                     self.fsm[a].force(F.FAULT, self.now(), f"recovery failed: {e}")
                 self.emit("EVT_RECOVERY_FAILED", arms=arms, error=str(e))
+        finally:
+            with self.lk:
+                self.recovering -= set(arms)
 
     def _reconcile_locked(self, why, s=None):
         """Make the ledger agree with the sensors for the WHOLE cell (CONTRACT.md §8):
@@ -758,6 +917,10 @@ class Supervisor:
         todo = [(p, t) for p, t in self.net.find(_is_part)
                 if p not in run_places and not t.get("unknown") and (t.get("status") != "verified" or p == UNVERIFIED)]
         explained = {at(p) for p, t in self.net.find(_is_part) if at(p) and t.get("status") == "verified"}
+        for r in self.runs.values():                     # a station a running skill takes its part from is that part's
+            src = self._input_place(r.st, None) or ""
+            if src.startswith("PART@"):
+                explained.add(src[5:])
         later = []
         claimed = {a for p, t in self.net.find(_is_part) if p.startswith("HELD@") and t.get("status") == "verified"
                    for a in p.split("@")[1]}
@@ -846,6 +1009,8 @@ class Supervisor:
                                           "holders": holders}, "t": round(self.now(), 3)}
         if dest.startswith("PART@") and "pos" not in upd and place != dest:
             new["pos"] = self.W.target(dest[5:], tok)          # it moved: the station's nominal spot
+        if self.goal and dest.startswith("PART@") and new.get("status") == "verified":
+            new = self.goal.passed(new, dest[5:])
         self.net.add_place(dest)
         self.net.apply("RECONCILE", [(place, tok)], [(dest, new)], t_now=self.now(), note=why)
         changed.append({"part": tok["part"], "from": place, "to": dest, "status": new["status"]})
@@ -867,6 +1032,8 @@ class Supervisor:
                 st = place[5:]
                 new["pos"], new["grasp"] = self.W.target(st, t), None
                 consume += [(f"FREE@{st}", f) for f in self.net.places.get(f"FREE@{st}", [])]   # atomically occupied
+                if self.goal:
+                    new = self.goal.passed(new, st)
             self.net.add_place(place)
             bad = self.net.apply("OPERATOR_CONFIRM", consume, [(place, new)], t_now=self.now())
             self._check_inv(bad, "operator")
@@ -927,6 +1094,11 @@ class Supervisor:
                 return {"ok": True, "mode": AUTO}
             if self.runs:
                 return {"ok": False, "reason": "RUNS_STILL_STOPPING", "detail": list(self.runs)}
+            if self.recovering:
+                return {"ok": False, "reason": "RECOVERY_STILL_STOPPING", "detail": sorted(self.recovering)}
+            if self.adapter.age() > STALE_S or self.adapter.io_age() > STALE_S:
+                return {"ok": False, "reason": "NO_SENSORS", "detail": {"state_age_s": round(self.adapter.age(), 2),
+                                                                       "io_age_s": round(self.adapter.io_age(), 2)}}
             self.mode, self.suspend_reason = AUTO, None
             if self.external_reset:                        # parts went back to the layout: re-seed the hint there
                 self.external_reset = False
@@ -975,6 +1147,13 @@ class Supervisor:
                 self.metrics["event_gaps"] += 1
                 self.emit("EVT_EVENT_GAP", **d)
                 self.suspend("EVENT_GAP", d)
+        age, io_age = self.adapter.age(), self.adapter.io_age()
+        if age < 1e9:
+            self.metrics["sensor_age_max_s"] = round(max(self.metrics.get("sensor_age_max_s", 0.0), age, io_age), 3)
+        if self.mode == AUTO and (age > STALE_S or io_age > STALE_S):
+            self.suspend("SENSORS_STALE", {"state_age_s": round(age, 2), "io_age_s": round(io_age, 2),
+                                           "hint": "the link to the cell is down or slow: nothing is vouched for"})
+            return
         self.vio.sample()
         with self.lk:
             if self.recipe.on_tick and self.mode == AUTO:
@@ -1071,7 +1250,19 @@ class Supervisor:
                 continue
             for tok in list(toks):
                 owners = set(tok.get("by", ""))
-                if any(owners & set(r.arms) for r in self.runs.values()) or any(self._holding(s, a) for a in owners):
+                if any(owners & set(r.arms) for r in self.runs.values()):
+                    continue
+                holding = {a for a in owners if self._holding(s, a)}
+                if holding and holding != owners and len(owners) > 1:
+                    # a two-arm lock whose other arm let go (a failed carry): the lock narrows to the arm still holding
+                    by = "".join(sorted(holding))
+                    bad = self.net.apply("ZONE_NARROWED", [(p, tok)], [(f"ZONE_{tok['zone']}:{by}",
+                                                                         {"kind": "zone", "zone": tok["zone"], "by": by})],
+                                         t_now=self.now())
+                    self.emit("EVT_ZONE_NARROWED", zone=tok["zone"], was=tok.get("by"), now=by)
+                    self._check_inv(bad, "zone_watch")
+                    continue
+                if holding:
                     continue
                 if any(self.fsm[a].state not in (F.IDLE,) for a in owners):
                     continue
@@ -1159,10 +1350,13 @@ class Supervisor:
         self.audit["current"] = cur
 
     # ================================================================== view
-    def reset_cell(self, recipe=None, seed=None, ideal=None):
+    def reset_cell(self, recipe=None, seed=None, ideal=None, job=None, keep_goal=False):
+        """Reset the simulated cell and load a net. The job is cleared unless `job` names a new one (or keep_goal)."""
         with self.lk:
             if self.runs:
                 return {"ok": False, "reason": "RUNS_ACTIVE", "detail": list(self.runs)}
+            if not keep_goal:
+                self.goal = self.planner = self._goal_spec = None
         body = {}
         if seed is not None:
             body["seed"] = seed
@@ -1171,7 +1365,11 @@ class Supervisor:
         self.adapter.cmd("/api/reset", **body)
         time.sleep(0.3)
         self.load(recipe or self.recipe.name, world=None, why="commanded reset")
-        return {"ok": True, "recipe": self.recipe.name}
+        if job:
+            r = self.set_goal(job=job)
+            if not r["ok"]:
+                return r
+        return {"ok": True, "recipe": self.recipe.name, "goal": self.goal.name if self.goal else None}
 
     def view(self):
         with self.lk:
@@ -1191,7 +1389,8 @@ class Supervisor:
             return {
                 "t": round(self.now(), 3), "mode": self.mode, "suspend_reason": self.suspend_reason,
                 "recipe": {"name": self.recipe.name, "title": self.recipe.title, "notes": self.recipe.notes,
-                           "layout": self.recipe.layout, "zones": self.zones, "stations": self.recipe.stations},
+                           "layout": self.recipe.layout, "zones": self.zones, "stations": self.recipe.stations,
+                           "parks": self.parks, "generated": bool(self.recipe.cell)},
                 "places": {p: [_slim(t) for t in v] for p, v in net.places.items()},
                 "world": [{"place": p, "part": t["part"], "status": t.get("status"), "unknown": bool(t.get("unknown"))}
                           for p, t in net.find(_is_part)],
@@ -1220,12 +1419,15 @@ class Supervisor:
                             "bypasses": self.metrics["bypasses"], "event_gaps": self.metrics["event_gaps"],
                             "invariant_violations": self.metrics["invariant_violations"],
                             "recoveries": self.metrics["recoveries"],
+                            "sensor_age_max_s": self.metrics.get("sensor_age_max_s"),
                             "decision_ms_p50": round(statistics.median(dm), 3) if dm else None,
                             "decision_ms_p99": round(sorted(dm)[int(0.99 * (len(dm) - 1))], 3) if dm else None,
                             "sim_http_ms_p50": round(statistics.median(lat), 2) if lat else None,
                             "fsm_illegal": sum(f.illegal for f in self.fsm.values())},
                 "audit": {k: (round(v, 2) if isinstance(v, float) else v) for k, v in self.audit.items()},
                 "invariants": [n for n, _ in net.invariants],
+                "goal": self.goal.status(net) if self.goal else None,
+                "jobs": {k: v.get("title", "") for k, v in G.JOBS.get(self.W.scene, {}).items()},
                 "scene": self.W.scene,
                 "conveyor": (self.adapter.io() or {}).get("conveyor"),
                 "dispense": (self.adapter.io() or {}).get("dispense"),

@@ -16,8 +16,25 @@ source ~/robotics_simulation/.venv/bin/activate
 ./run.sh                              # simulator, http://127.0.0.1:8700  (realistic errors, seed 1)
 python -m supervisor.server           # supervisor, http://127.0.0.1:8800  <- open this page
 python -m supervisor.demos all        # or: s2 | s1 | faults | f_weak_grip | ...  (also buttons on the page)
-python -m supervisor.analysis         # offline proof of both recipes
+python -m supervisor.demos cell_all   # the generated cell net: goal-driven jobs + every fault case on it
+python -m supervisor.analysis         # offline proofs: the hand-written recipes, and the cell net per job
+python -m supervisor.cellnet default  # the world analysis and the generated net, vs the hand-written recipes
 ```
+
+**The universal cell net (step 1, [`docs/supervisor/CELL_NET.md`](../docs/supervisor/CELL_NET.md)).** The
+supervisor now starts with the net generated from the cell:
+- **Reach:** which arm reaches which station.
+- **Zones** over the shared stations.
+- **Parks** outside them.
+- **Skills:** PICK/PLACE by jaws or cup wherever an arm reaches; two-arm skills where both do; the process point;
+  the belt.
+- **A job is a goal** (Job card on the page, or `POST /sup/goal`): where each part ends up, through which stations,
+  after which process steps, in which order.
+- **The shield adds** the job guards and a dead-end look-ahead.
+- **The planner** (`GET /sup/plan`) gives the shortest way there. The page's Run job button follows it.
+
+The hand-written recipes (`s1_beam`, `s2_handover`, `s3_sort`, `s4_seal`) stay as proven job templates. Their
+scripted scenarios and regression cases are unchanged.
 
 The page shows the simulator's 3D view with the overlay (zones coloured by lock owner, the ledger's belief of each
 part as a ghost box, FSM state per arm, supervisor mode), the live Petri net, both FSMs, every shield decision with
@@ -47,13 +64,16 @@ python -m supervisor.server       # in each case
 | `skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
 | `world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue | when GIDE is launched we connect object registry, real world zones we would define like, this is for depiction purpose.
 below recipes mean that petrinets variations, recovery, fault detection, for defined scenerios like S1-S4(depicting real use cases)
-| `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes; re-entry variants; the registry |
+| `cellnet.py` | the universal cell net: world analysis (reach, shared stations, zones, parks, tools), generated skills, comparison with the recipes |
+| `registry.py` | skill registration: a skill as data, checked (reach, capability, verification, dry run) and every job re-proved before it joins the net |
+| `goals.py` | jobs as goals: spec, job guards, work orders, the search for the dead-end look-ahead and the planner; the jobs per scene |
+| `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes (job templates); re-entry variants; the registry (with `cell:<scene>`) |
 | `recipes_s3.py` | S3: camera tracking in the belt frame, allocation, intercept guard, missed parts, S3 auditor |
 | `recipes_s4.py` | S4: tray pick/present/index/place, seam tokens, dispense with pause and resume |
 | `core.py` | the supervisor: shield, runs, failure → FAULT, recovery, reconciliation, suspend/resume, zone watcher, auditor |
-| `analysis.py` | offline check: every reachable state, failures included, for invariant violations and traps |
+| `analysis.py` | offline check: every reachable state, failures included, for invariant violations and traps; per job for the cell net (parts and tool classes unfolded, the look-ahead modelled) |
 | `server.py` | `/sup` API, live page, overlay, scenario runner, fault injection |
-| `demos.py` | the scripted "AI": 2 nominal + 6 fault scenarios |
+| `demos.py` | the scripted "AI": nominal and fault scenarios on the recipes; the goal-directed policy and its jobs on the cell net (`g_*`), and every fault case again on the cell net (`cell_*`) |
 | `web/` | live page and 3D overlay |
 
 ## Results (26 Nov 2026, step 3a world: seed 1 errors + valve lag 73 ms + sensor noise + presence sensors, real time)
@@ -115,6 +135,25 @@ What building S3/S4 found (fixed, kept as lessons):
 - an aborted intercept must release the cup before it leaves, or it carries off a part the ledger put back on the belt;
 - a holder is matched to a part by where the part is (and who last held it), not only by "some gripper holds something";
 - the shared belt zone is the throughput limit (one arm at the belt at a time); per-lane zones are the next option.
+  On the cell net an arm starts a belt pick only once the part is in its reach, so neither waits inside the zone.
+
+## Results on the cell net (step 1, 28 Nov 2026, seed-1 world, real time)
+
+| scenario | goal | skills ok | failed (caught) | desync / silent | invariant breaks |
+|---|---|---|---|---|---|
+| `g_s2` job s2: the planner finds the hand-over | reached, 37 s | 4 | – | 0 / 0 | 0 |
+| `g_s1` job s1: two-arm skills only (20.7 kg) | reached, 22 s | 3 | – | 0 / 0 | 0 |
+| `g_s1s2` job s1s2 (bar first), then job restore | both reached, 114 s | 14 | – | 0 / 0 | 0 |
+| `g_route` detour job (no recipe for it: route stand 2 then stand 1, the beam moved out of the way and back) | reached, 122 s | 16 | – | 0 / 0 | 0 |
+| `cell_f_*` the 7 fault cases on the cell net | as their scripts end | – | each fault caught as on the recipes | 0 / 0 | 0 |
+| `g_s4` job seal; `cell_s4`; `cell_f_s4_pressure_drop` (roles derived: A holds, B seals) | reached | 10 each | PROCESS_PAUSE, resumed | 0 / 0 | 0 |
+| `g_s3` / `cell_f_s3_rush` (29 Nov: allocation to whichever arm is free, bins from the rule, windows from reach) | 8/8, 8/8 sorted, 0 wrong bins (was 5/8, 6/8 by lane) | 16 each | | 0 / 0 | 0 |
+
+The probes are refused as intended: `GOAL_NOT_IN_JOB`, `PAYLOAD_EXCEEDED`, `GOAL_ORDER`, `VIA_INCOMPLETE`,
+`PROCESS_INCOMPLETE`, `GOAL_DEAD_END` (a box offered to a flat's bin), and `GOAL_UNREACHABLE` (a goal through stand 2
+while the beam, outside that job, lies there). The hand-written recipes' 13 scenarios are unchanged and clean.
+The proofs: all four recipes, plus the cell net for every job (16 968 to 61 232 states). Tests: 53 (35 simulator,
+18 cell net).
 
 ## The ledger follows the cell, not the recipe
 

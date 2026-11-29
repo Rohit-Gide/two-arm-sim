@@ -177,7 +177,7 @@ def tool_change_steps(arm, old, new, sup):
         ("phase", F.RETREAT),
         ("line", arm, up(d1), 0.0, 0.2),
         ("pose", arm, via, 0.0, 0.5),
-        ("pose", arm, sup.W.parks[arm], 0.0, 0.5),
+        ("pose", arm, sup.parks[arm], 0.0, 0.5),
     ]
     return steps
 
@@ -670,7 +670,7 @@ class Executor:
         except Exception:
             pass
         try:
-            r = self.ad.cmd(f"/api/arm/{arm}/move_pose", pos=self.sup.W.extra["stage"][arm], tool_down=0.0, speed=0.6)
+            r = self.ad.cmd(f"/api/arm/{arm}/move_pose", pos=self.sup.belt_cfg("stage")[arm], tool_down=0.0, speed=0.6)
             self._await_moves({arm: r["id"]}, r["duration"])
             self.sup.zone_exit(self.run_id, arm)
         except Exception:
@@ -678,7 +678,7 @@ class Executor:
 
     def _intercept_hover(self, arm, pid):
         pos, top = self._predict(pid, self.HOVER_AHEAD_S)
-        lo, hi = self.sup.W.extra["window"][arm]
+        lo, hi = self.sup.belt_cfg("window")[arm]
         if pos[1] < lo:
             raise SkillFail("INTERCEPT_INFEASIBLE", {"part": pid, "predicted_y": round(pos[1], 3), "window": [lo, hi]})
         self.hover = [pos[0], min(pos[1], hi), top + CUP_OFF + self.HOVER_DZ]     # upstream: wait at the window's edge
@@ -750,7 +750,8 @@ class Executor:
         g = part.get("grasp_local", [0.0, 0.0, 0.055])
         origin = T[:3, 3] - np.array([0.0, 0.0, g[2]])          # the held tray hangs level under the tool
         hx, hy, hz = (v / 2 for v in part["size"])
-        nl = np.array([math.cos(-yaw), math.sin(-yaw)])        # world +x seen in the tray's frame
+        sx = math.copysign(1.0, float(kin.BASE[arm][0, 3] - origin[0]))   # the processor's side of the part
+        nl = sx * np.array([math.cos(-yaw), math.sin(-yaw)])   # the direction to the processor, in the tray's frame
         ins, trim = ex["seam_inset"], ex["seam_trim"]
         if abs(nl[0]) >= abs(nl[1]):
             e = math.copysign(hx - ins, nl[0])

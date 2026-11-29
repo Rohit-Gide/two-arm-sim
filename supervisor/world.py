@@ -1,6 +1,6 @@
 """The world model per scene: what the supervisor knows about the cell before it senses anything.
 
-this is a scene 4(two arms doing sorting job in different environments), A World holds the stations (where parts can be, how their presence is sensed, whether they hold one part or many),
+this is a scene 3(two arms doing sorting job in different environments), A World holds the stations (where parts can be, how their presence is sensed, whether they hold one part or many),
 the named parts it must always account for (custody), the layout HINT used after a commanded reset, the park poses,
 and the product catalogue. It never comes from the simulator's ground truth: on a real cell it is the cell's
 configuration (PLC station manifest, fixture drawings, SKU registry). Recipes are workflows over one World."""
@@ -91,7 +91,8 @@ S3 = World("s3_sort", S3_STATIONS, [], lambda: [], {"a": [-0.5, 0.0, 1.1], "b": 
                       window={"a": [-0.55, 0.65], "b": [-0.55, 0.65]},       # y range where each arm intercepts
                       lane_x={"a": -0.09, "b": 0.09},
                       sort={"a": {"box": "bin_a1", "flat": "bin_a2"}, "b": {"box": "bin_b1", "flat": "bin_b2"}},
-                      stage={"a": [-0.45, 0.0, 1.0], "b": [0.45, 0.0, 1.0]}))
+                      stage={"a": [-0.45, 0.0, 1.0], "b": [0.45, 0.0, 1.0]},
+                      belt_zone={"x": [-0.3, 0.3], "y": [-1.35, 1.35], "z": [0.0, 1.2]}))
 
 # ------------------------------------------------------------------ s4_process (S4)
 S4_STATIONS = {"table_a": DEFAULT_STATIONS["table_a"],
@@ -105,6 +106,11 @@ def _s4_nominal():
 S4 = World("s4_process", S4_STATIONS, ["tray"], _s4_nominal,
            {"a": [-0.55, 0.35, 1.15], "b": [0.75, -0.35, 1.15]},
            tools={"fitted": {"a": "pneumatic", "b": "dispenser"}, "rack": {"a": ["vacuum"], "b": ["pneumatic"]}},
-           extra=dict(present=[0.0, 0.0, 1.055], seam_inset=0.015, seam_trim=0.03, standoff=0.006))
+           extra=dict(present=[0.0, 0.0, 1.055], seam_inset=0.015, seam_trim=0.03, standoff=0.006,
+                      # the process point, for the generated cell net (cellnet.py): where, with which tool, how many
+                      # sides. Who holds and who processes is derived from reach, grip and tools (holder= / processor=
+                      # would restrict it, as an override)
+                      process={"seal": dict(point=[0.0, 0.0, 1.055], tool="nozzle", sides=4,
+                                            accepts=["TRAY-400"])}))
 
 WORLDS = {w.scene: w for w in (DEFAULT, S3, S4)}

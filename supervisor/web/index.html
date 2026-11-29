@@ -57,6 +57,12 @@
     <div class="card"><h2 id="title">Petri net</h2><svg id="net" viewBox="0 0 700 335"></svg>
       <div class="hint">Places hold tokens (parts by name, coloured verified · stale · unverified). Transitions: <span class="ok">enabled</span> ·
         <span style="color:var(--run)">running</span> · <span class="dim">blocked</span>. Dashed: zone lock granted at start.</div></div>
+    <div class="card"><h2>Job · a goal over the net <span class="dim" id="goalstate"></span></h2>
+      <div class="row"><select id="job"></select><button id="setjob" class="primary">Set job</button>
+        <button id="cleargoal">Clear</button><button id="plan">Plan</button>
+        <button id="runjob" class="primary" title="the goal-directed policy: follow the planner from the cell as it is">Run job</button></div>
+      <div id="goal" class="mono" style="font-size:12px;margin-top:6px"></div>
+      <div id="plantxt" class="mono dim" style="font-size:11.5px;margin-top:4px"></div></div>
     <div class="card"><h2>Cell ledger (every part, whatever the recipe)</h2><div id="world" class="mono" style="font-size:12px"></div></div>
     <div class="card"><h2>Arm FSMs</h2><div id="fsm"></div></div>
     <div class="card"><h2>Scenarios <span class="dim" id="demostate"></span></h2>
@@ -119,9 +125,10 @@ function drawNet(st) {
     const running = t.status === "running" || variants.some((v) => v.status === "running");
     const enabled = t.status === "enabled" || variants.some((v) => v.status === "enabled");
     const col = running ? "var(--run)" : enabled ? "var(--ok)" : "#4a5361";
-    const w = Math.max(70, t.name.length * 8 + 16);
-    out.push(`<g><rect x="${tp[0] - w / 2}" y="${tp[1] - 16}" width="${w}" height="32" rx="4" fill="${running ? "#1b2c46" : "#1a2027"}" stroke="${col}" stroke-width="${running || enabled ? 2.2 : 1}"/>
-      <text x="${tp[0]}" y="${tp[1] + 4.5}" fill="${col}" font-size="12.5" font-weight="600" text-anchor="middle">${esc(t.name)}</text>
+    const label = (L.labels && L.labels[t.name]) || t.name, h = L.compact ? 24 : 32;
+    const w = Math.max(L.compact ? 56 : 70, label.length * (L.compact ? 7.4 : 8) + 14);
+    out.push(`<g><rect x="${tp[0] - w / 2}" y="${tp[1] - h / 2}" width="${w}" height="${h}" rx="4" fill="${running ? "#1b2c46" : "#1a2027"}" stroke="${col}" stroke-width="${running || enabled ? 2.2 : 1}"/>
+      <text x="${tp[0]}" y="${tp[1] + 4.5}" fill="${col}" font-size="${L.compact ? 11.5 : 12.5}" font-weight="600" text-anchor="middle">${esc(label)}</text>
       <title>${esc(t.name)}: ${running ? "running" : enabled ? "enabled" : "blocked, missing " + t.missing.join(", ")}</title></g>`);
   }
   for (const [p, xy] of Object.entries(P)) {
@@ -193,6 +200,34 @@ function drawLogs(st) {
     (io.sim_io && (Object.keys(io.sim_io.presence_stuck || {}).length || Object.keys(io.sim_io.vacuum_leak || {}).length) ? `<div class="warn">injected in the simulator: ${esc(JSON.stringify(io.sim_io))}</div>` : "");
 }
 
+let jobsScene = null;
+function drawGoal(st) {
+  if (jobsScene !== st.scene) {
+    jobsScene = st.scene;
+    $("#job").innerHTML = Object.entries(st.jobs || {}).map(([k, t]) => `<option value="${k}" title="${esc(t)}">${k}</option>`).join("");
+  }
+  const g = st.goal;
+  if (g && document.activeElement !== $("#job") && [...$("#job").options].some((o) => o.value === g.name)) $("#job").value = g.name;
+  $("#goalstate").innerHTML = g ? (g.done ? `· <span class="ok">${esc(g.name)} reached</span>` : `· ${esc(g.name)}`) : "· none";
+  if (!g) { $("#goal").innerHTML = `<span class="dim">no job: every legal proposal is accepted. Set one to add the job guards and the dead-end look-ahead.</span>`; return; }
+  const rows = Object.entries(g.parts || {}).map(([p, s]) => {
+    const via = s.via.length ? ` · via ${s.via.map((v, i) => i < s.via_done ? `<span class="ok">${esc(v)}</span>` : esc(v)).join(" → ")}` : "";
+    const pr = Object.entries(s.process || {}).map(([k, ok]) => ` · ${esc(k)} <span class="${ok ? "ok" : "warn"}">${ok ? "done" : "to do"}</span>`).join("");
+    return `<div><b class="${s.done ? "ok" : ""}">${esc(p)}</b> ${esc(s.place || "?")} → ${esc(s.to)}${via}${pr}${s.done ? ' <span class="ok">✓</span>' : ""}</div>`;
+  });
+  if (g.order && g.order.length) rows.push(`<div class="dim">order: ${g.order.map((o) => o.join(" before ")).join(", ")}</div>`);
+  if (g.rules) rows.push(`<div class="dim">rule: ${esc(JSON.stringify(g.rules.sort))}</div>`);
+  rows.push(`<div class="dim">${esc(g.title || "")} · parts outside the job: ${g.others}</div>`);
+  $("#goal").innerHTML = rows.join("");
+}
+async function showPlan() {
+  const p = await get("/sup/plan");
+  $("#plantxt").innerHTML = !p.ok ? esc(p.reason) : p.plan === null ? `<span class="bad">no plan: ${esc(JSON.stringify(p.blocked))}</span>`
+    : p.plan.length === 0 ? `<span class="ok">nothing left to do</span>`
+    : `plan (${p.plan.length} steps, ${p.search ? p.search.states + " states, " : ""}${p.ms ?? ""} ms): ` +
+      p.plan.map((s) => `${s.arms.join("+").toUpperCase()} ${s.skill}${s.station ? " " + s.station : ""}${s.part ? " " + s.part : ""}`).join(" → ");
+}
+
 async function refresh() {
   try {
     const st = await get("/sup/state");
@@ -201,7 +236,7 @@ async function refresh() {
     m.style.color = st.mode === "AUTO" ? "var(--ok)" : "var(--bad)";
     $("#title").textContent = `Petri net · ${st.recipe.title}`;
     if ($("#recipe").value !== st.recipe.name && document.activeElement !== $("#recipe")) $("#recipe").value = st.recipe.name;
-    drawNet(st); drawFsm(st); drawTiles(st); drawLogs(st);
+    drawNet(st); drawFsm(st); drawTiles(st); drawLogs(st); drawGoal(st);
     const occ = Object.entries(st.vio.read);
     $("#world").innerHTML = st.world.map((w) => `<div><b style="color:${STATUS[w.status] || "#ccc"}">${esc(w.part)}</b> · ${esc(w.place)} · ${w.unknown ? '<span class="bad">unknown object: identify it (operator)</span>' : esc(w.status)}</div>`).join("") +
       (st.tools || []).map((t) => `<div><b style="color:var(--ab)">${esc(t.id)}</b> · ${esc(t.place)}${t.slot ? " · " + esc(t.slot) : ""}</div>`).join("") +
@@ -221,7 +256,8 @@ async function refreshDemo() {
 
 (async function init() {
   const r = await get("/sup/recipes");
-  $("#recipe").innerHTML = r.recipes.map((n) => `<option value="${n}">${n}</option>`).join("");
+  $("#recipe").innerHTML = r.recipes.filter((n) => !r.scene_of || r.scene_of[n] === r.scene)
+    .map((n) => `<option value="${n}">${n}</option>`).join("");
   $("#recipe").value = r.loaded;
   const d = await get("/sup/demo");
   $("#demos").innerHTML = Object.entries(d.scenarios).map(([k, doc]) =>
@@ -237,9 +273,14 @@ document.querySelectorAll("[data-inject]").forEach((b) => b.onclick = () => post
 document.querySelectorAll("[data-recover]").forEach((b) => b.onclick = () => post("/sup/recover", { arms: b.dataset.recover.split(",") }));
 $("#analysis").onclick = async () => {
   $("#anres").textContent = "checking…";
-  const a = await get("/sup/analysis?recipe=" + $("#recipe").value);
-  $("#anres").innerHTML = `${a.proved ? '<span class="ok">proved</span>' : '<span class="bad">NOT proved</span>'} · ${a.states} states · ${a.traps} traps · ${a.invariant_violations.length} invariant violations`;
+  const a = await get("/sup/analysis?recipe=" + encodeURIComponent($("#recipe").value));
+  $("#anres").innerHTML = `${a.proved ? '<span class="ok">proved</span>' : '<span class="bad">NOT proved</span>'}${a.job ? " for job " + esc(a.job) : ""} · ${a.states} states · ${a.traps} traps · ${a.invariant_violations.length} invariant violations`;
 };
+$("#setjob").onclick = async () => { const r = await post("/sup/goal", { job: $("#job").value });
+  $("#plantxt").innerHTML = r.ok ? "" : `<span class="bad">${esc(r.reason)}: ${esc(JSON.stringify(r.detail))}</span>`; if (r.ok) showPlan(); };
+$("#cleargoal").onclick = () => { post("/sup/goal", { clear: true }); $("#plantxt").textContent = ""; };
+$("#plan").onclick = showPlan;
+$("#runjob").onclick = () => post("/sup/demo", { name: "policy" });
 </script>
 </body>
 </html>

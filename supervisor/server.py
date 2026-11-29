@@ -14,7 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
-from . import analysis, demos
+from . import analysis, cellnet, demos, goals, registry
 from .core import Supervisor
 from .recipes import REGISTRY
 
@@ -25,6 +25,12 @@ ENDPOINTS = [
     ("GET", "/sup/state", "everything: mode, marking, transitions, FSMs, runs, proposals, events, trace, audit, metrics"),
     ("GET", "/sup/analysis?recipe=", "offline reachability check of a recipe (invariants, traps)"),
     ("GET", "/sup/recipes", "recipe names"),
+    ("GET", "/sup/goal", "the job: its goal, every part's progress, and the jobs of this scene"),
+    ("POST", "/sup/goal", "{job} | {goal: {parts: {p: {to, via?, process?}}, order?, rules?}} | {clear: true}"),
+    ("GET", "/sup/plan", "the planner's shortest sequence of skills from the ledger to the goal"),
+    ("GET", "/sup/cell", "the world analysis behind the generated cell net: reach, shared stations, zones, parks"),
+    ("GET", "/sup/skills", "the skills registered on this scene's cell net, and the net version"),
+    ("POST", "/sup/skills", "{spec} register a skill (checked, every job re-proved, then the net reloads) | {remove: name}"),
     ("POST", "/sup/propose", "{arm|arms, skill, station?, part?, params?, wait_s?, source?} -> accepted run or rejection"),
     ("POST", "/sup/recover", "{arm|arms} reset fault, safe retreat, release zones, reconcile"),
     ("POST", "/sup/suspend", "{reason?}"),
@@ -58,18 +64,51 @@ def run_demo(port, name):
         DEMO["running"] = None
 
 
-def make_handler(sup: Supervisor, sim_url: str):
+LOCAL = {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
+def _hostname(v):
+    """The host part of a Host header or an Origin URL ('127.0.0.1:8800', 'http://localhost:8700')."""
+    if not v:
+        return None
+    v = urlparse(v).hostname if "://" in v else v.rsplit(":", 1)[0] if v.count(":") == 1 else v
+    return (v or "").strip("[]").lower() or None
+
+
+def make_handler(sup: Supervisor, sim_url: str, hosts=frozenset(LOCAL)):
+    """Only this machine's pages may command the cell: a request whose Host is not one of `hosts` (DNS rebinding)
+    or whose Origin is another site is refused, a POST body must be JSON (so a page cannot send a 'simple'
+    cross-site form), and CORS is granted only to local origins (the simulator's viewer overlay). This is not
+    authentication: on a real cell the drivers accept commands only from the supervisor's host."""
+    hosts = {h.strip("[]").lower() for h in hosts}
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, *a):
             pass
 
+        def _origin_ok(self):
+            o = self.headers.get("Origin")
+            return o is None or _hostname(o) in hosts
+
+        def _refused(self, write):
+            if _hostname(self.headers.get("Host")) not in hosts:
+                return self._json(403, {"ok": False, "error": "host_not_allowed"}) or True
+            if not self._origin_ok():
+                return self._json(403, {"ok": False, "error": "origin_not_allowed"}) or True
+            if write and int(self.headers.get("Content-Length") or 0) and \
+                    (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                return self._json(415, {"ok": False, "error": "content_type", "message": "send application/json"}) or True
+            return False
+
         def _send(self, status, data: bytes, ctype):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if self.headers.get("Origin") and self._origin_ok():
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
+                self.send_header("Vary", "Origin")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(data)
@@ -78,14 +117,17 @@ def make_handler(sup: Supervisor, sim_url: str):
             self._send(status, json.dumps(obj, default=str).encode(), "application/json")
 
         def do_OPTIONS(self):
-            self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_response(204 if self._origin_ok() else 403)
+            if self.headers.get("Origin") and self._origin_ok():
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self):
+            if self._refused(False):
+                return
             u = urlparse(self.path)
             q = dict(parse_qsl(u.query))
             if u.path == "/sup":
@@ -96,12 +138,30 @@ def make_handler(sup: Supervisor, sim_url: str):
                 return self._json(200, {"running": DEMO["running"], "last": DEMO["last"], "log": list(DEMO["log"]),
                                         "scenarios": {k: (v.__doc__ or "").strip() for k, v in demos.SCENARIOS.items()}})
             if u.path == "/sup/recipes":
-                return self._json(200, {"recipes": list(REGISTRY), "loaded": sup.recipe.name})
+                return self._json(200, {"recipes": list(REGISTRY), "loaded": sup.recipe.name, "scene": sup.W.scene,
+                                        "scene_of": {n: n.split(":", 1)[1] if n.startswith("cell:") else REGISTRY[n]().scene
+                                                     for n in REGISTRY}})
             if u.path == "/sup/analysis":
                 name = q.get("recipe", sup.recipe.name)
                 if name not in REGISTRY:
                     return self._json(404, {"ok": False, "error": "no_such_recipe"})
+                if name.startswith("cell:"):                 # a generated net is proved per job (its goal)
+                    job = q.get("job") or (sup.goal.name if sup.goal and sup.goal.name in analysis.jobs_of(name) else None)
+                    return self._json(200, analysis.check_cell(name.split(":", 1)[1], job))
                 return self._json(200, analysis.check(REGISTRY[name]()))
+            if u.path == "/sup/goal":
+                with sup.lk:
+                    return self._json(200, {"goal": sup.goal.status(sup.net) if sup.goal else None,
+                                            "jobs": goals.JOBS.get(sup.W.scene, {})})
+            if u.path == "/sup/plan":
+                r = sup.plan()
+                return self._json(200 if r["ok"] else 409, r)
+            if u.path == "/sup/skills":
+                sc = sup.W.scene
+                return self._json(200, {"scene": sc, "version": registry.version(sc), "registered": registry.registered(sc),
+                                        "net": sup.recipe.name})
+            if u.path == "/sup/cell":
+                return self._json(200, cellnet.model(sup.W.scene).report() | {"compare": cellnet.compare(sup.W.scene)})
             name = "index.html" if u.path in ("/", "") else u.path.lstrip("/")
             f = (WEB / name).resolve()
             if WEB.resolve() in f.parents and f.is_file():
@@ -109,6 +169,8 @@ def make_handler(sup: Supervisor, sim_url: str):
             self._json(404, {"ok": False, "error": "not_found", "path": u.path})
 
         def do_POST(self):
+            if self._refused(True):
+                return
             u = urlparse(self.path)
             n = int(self.headers.get("Content-Length") or 0)
             try:
@@ -136,11 +198,17 @@ def make_handler(sup: Supervisor, sim_url: str):
                 if p == "/sup/conveyor":                  # the belt and its feeder belong to the cell: through here
                     body = {k: b[k] for k in ("speed", "auto", "feed_one") if k in b}
                     return self._json(200, sup.belt_command(body))
+                if p == "/sup/skills":
+                    return self._json(*register_skill(sup, b))
                 if p == "/sup/load":
                     r = sup.switch_recipe(b["recipe"])
                     return self._json(200 if r["ok"] else 409, r)
                 if p == "/sup/reset":
-                    r = sup.reset_cell(b.get("recipe"), b.get("seed"), b.get("ideal"))
+                    r = sup.reset_cell(b.get("recipe"), b.get("seed"), b.get("ideal"), job=b.get("job"),
+                                       keep_goal=bool(b.get("keep_goal")))
+                    return self._json(200 if r["ok"] else 409, r)
+                if p == "/sup/goal":
+                    r = sup.clear_goal() if b.get("clear") else sup.set_goal(b.get("goal"), b.get("job"))
                     return self._json(200 if r["ok"] else 409, r)
                 if p == "/sup/demo":
                     name = b.get("name")
@@ -189,7 +257,11 @@ def inject(sup: Supervisor, sim_url: str, b: dict):
         return {"ok": True, "injected": k, "dropout": sup.vio.dropout}
     if k == "bypass_move":                   # someone drives an arm without asking the supervisor
         arm = b.get("arm", "b")
-        body = json.dumps({"joints_deg": b.get("joints_deg", [25, 10, -10, 0, -80, 0]), "speed": 0.3}).encode()
+        q = b.get("joints_deg", [25, 10, -10, 0, -80, 0])
+        if arm not in ("a", "b") or not (isinstance(q, list) and len(q) == 6 and
+                                         all(isinstance(x, (int, float)) and abs(x) <= 360 for x in q)):
+            return {"ok": False, "error": "bad_bypass", "hint": "arm a|b, joints_deg: 6 numbers in degrees"}
+        body = json.dumps({"joints_deg": q, "speed": 0.3}).encode()
         req = urllib.request.Request(f"{sim_url}/api/arm/{arm}/move_joint", data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
         try:
@@ -201,15 +273,37 @@ def inject(sup: Supervisor, sim_url: str, b: dict):
                                                             "bypass_move", "vacuum_leak"]}
 
 
+def register_skill(sup, b):
+    """Register (or remove) a skill on the scene's cell net: checks and proofs run here, outside the supervisor's
+    lock; on success the cell net is reloaded over the cell as it is (refused while skills run: retry when idle)."""
+    sc = sup.W.scene
+    try:
+        if b.get("remove"):
+            rep = registry.remove(sc, b["remove"])
+        else:
+            rep = registry.register(sc, b["spec"])            # every job of the scene is re-proved
+    except registry.RegistrationError as e:
+        return 422, {"ok": False, "reason": e.reason, "detail": e.detail}
+    if sup.recipe.name == f"cell:{sc}":
+        rep["activated"] = sup.switch_recipe(f"cell:{sc}")
+    else:
+        rep["activated"] = {"ok": False, "reason": "NOT_ON_CELL_NET", "hint": "load recipe cell to use it"}
+    return 200, rep
+
+
 def main():
     ap = argparse.ArgumentParser(description="Supervisor (shield + Petri net + FSMs) for two-arm-sim")
     ap.add_argument("--sim", default="http://127.0.0.1:8700")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8800)
     ap.add_argument("--recipe", default=None, help="default: the one for the simulator's scene")
+    ap.add_argument("--stale-s", type=float, default=None, help="suspend when sensor data is older than this (default 3 s, the simulator's; a real cell: from metrics.sensor_age_max_s)")
     a = ap.parse_args()
+    if a.stale_s:
+        from . import core
+        core.STALE_S = a.stale_s
     sup = Supervisor(a.sim, a.recipe)
-    httpd = ThreadingHTTPServer((a.host, a.port), make_handler(sup, a.sim.rstrip("/")))
+    httpd = ThreadingHTTPServer((a.host, a.port), make_handler(sup, a.sim.rstrip("/"), LOCAL | {a.host}))
     httpd.daemon_threads = True
     print(f"supervisor   live page http://127.0.0.1:{a.port}/   API /sup   sim {a.sim}   recipe {a.recipe}", flush=True)
     try:

@@ -39,6 +39,7 @@ class SimAdapter:
         self._state = None
         self._state_t = 0.0
         self._io = None                   # GET /api/io: presence sensors, suction cup and vacuum (sim extension)
+        self._io_t, self.had_io = 0.0, False   # when the I/O image last arrived; whether this cell has one at all
         self.since = 0                    # last event number processed
         self._skip_next = 0               # fault injection: pretend the next k events were lost
         self.events = collections.deque(maxlen=300)      # controller-side events, for the page
@@ -147,7 +148,12 @@ class SimAdapter:
                 except Exception:
                     io = None                   # a simulator without the extension: virtual presence only
                 with self.lock:
-                    self._state, self._state_t, self._io = st, time.monotonic(), io
+                    now = time.monotonic()
+                    self._state, self._state_t = st, now
+                    if io is not None:            # a failed /api/io keeps the last image; its age says how old it is
+                        self._io, self._io_t, self.had_io = io, now, True
+                    elif not self.had_io:
+                        self._io = None
             except Exception:
                 pass
             time.sleep(self.state_dt)
@@ -271,6 +277,14 @@ class SimAdapter:
     def io(self):
         with self.lock:
             return self._io
+
+    def age(self):
+        """Seconds since the last state arrived from the cell (inf before the first)."""
+        return time.monotonic() - self._state_t if self._state is not None else float("inf")
+
+    def io_age(self):
+        """Seconds since the last I/O image (presence, vacuum, signals) arrived; 0 for a cell that has none."""
+        return time.monotonic() - self._io_t if self.had_io else 0.0
 
     def truth(self, st=None):
         st = st or self.raw()

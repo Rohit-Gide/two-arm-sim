@@ -1,4 +1,4 @@
-# Supervisor contract (v0.2: step 3a sensors, suction, valve lag)
+# Supervisor contract (v0.3: the universal cell net and jobs as goals; v0.2: step 3a sensors, suction, valve lag)
 
 The executable spec for the safety and execution layer that sits between a Physical AI (or a demo script standing in
 for one) and the two-arm cell. The architecture document explains *why*; this file says *exactly what*: states,
@@ -205,8 +205,10 @@ not the simulator's is refused (`SCENE_MISMATCH`). The custody invariant covers 
 **S3 belt frame.** The camera creates part tokens (`CAMERA_DETECT`); each keeps `pos0` at encoder `s0` and is
 predicted as `pos0 + axis·(s_now − s0)`; later frames re-anchor it (association within 40 mm, same class). Unseen
 for 0.8 s while in view → `stale`; predicted past the belt end → `MISSED` to the catch bin (verified by its sensor).
-Allocation (`ALLOCATE`, by the net): lane → arm, only while the intercept is still feasible, with the target bin from
-the sort rule. Guard on `PICK_BELT`: verified, hand empty (`HANDS_FULL`), predicted in the arm's window
+Allocation (`ALLOCATE`, by the net): on `s3_sort`, lane → arm, only while the intercept is still feasible, with the
+target bin from the sort rule. On `cell:s3_sort`, to whichever arm is free now, reaches a bin the job's rule allows
+and has the part in its window (from reach); `DEALLOCATE` puts a queued part back on the belt when its arm faults
+or can no longer get there. Guard on `PICK_BELT`: verified, hand empty (`HANDS_FULL`), predicted in the arm's window
 (`INTERCEPT_INFEASIBLE` past it, `NOT_YET` too far upstream). Interlock: the belt pauses from the cup's descent to
 lift-off (`EVT_BELT_HOLD`) and stops with the cell on any suspend.
 
@@ -235,6 +237,70 @@ New rejection codes: `TOOL_NOT_FITTED`, `RACK_FULL`, `SCENE_MISMATCH`, `HANDS_FU
 New failure codes: `INTERCEPT_MISSED`, `INTERCEPT_TIMEOUT`, `PROCESS_PAUSE`, `PROCESS_PRESSURE_LOW`,
 `BEAD_NOT_VERIFIED`, `NOZZLE_NOT_OUT`.
 
+## 9b. The universal cell net and jobs (step 1; details in `CELL_NET.md`)
+
+**The net.** The default net of every scene is `cell:<scene>`, generated from the world:
+- reach (nominal IK);
+- shared stations and their zones;
+- parks outside every zone;
+- each arm's tools and capabilities;
+- process points and the conveyor.
+
+A single-arm skill claims the zones its nominal path enters. Two-arm skills hold every shared zone from grasp to
+release. The hand-written recipes stay loadable as job templates.
+
+**The job.** A job is a goal, `POST /sup/goal {job}` or `{goal: {parts: {p: {to, via?, process?}}, order?, others?,
+rules?}}`:
+- `parts.p.to`: where the part ends up;
+- `via`: stations it passes on the way, in order. Any arrival counts: a skill, reconciliation or an operator;
+- `process`: steps done before it arrives. They become work-order tokens in the net;
+- `order`: `[first, then]`;
+- `others: keep` (the default): parts the job does not name stay where they are;
+- `rules.sort`: for camera parts, by class.
+
+A goal no sequence of skills can reach from the cell as it is is refused when set (`GOAL_UNREACHABLE`).
+
+**The shield, with a job set,** adds these checks after the skill's own guards and before the dry run:
+
+| code | when |
+|---|---|
+| `GOAL_NOT_IN_JOB` | the part is not in the job, and `others` is `keep` |
+| `GOAL_ORDER` | the part waits for a part that is not done yet |
+| `VIA_INCOMPLETE` | the part is brought to its target before its route is done |
+| `PROCESS_INCOMPLETE` | the part is brought to its target before its process steps are done |
+| `GOAL_PART_DONE` | a finished part is disturbed while no unfinished part needs its station |
+| `GOAL_DEAD_END` | should the skill succeed, no sequence of the net's skills reaches the goal any more (search on a copy of the net: skills atomic, running ones finished, faulted arms recovered); for camera parts, a part put on a one-way station that the rule does not want it on |
+
+**Feasibility.** One function serves the shield, the planner and the proof: `PAYLOAD_EXCEEDED` (more than 18 kg on
+one arm) and `GRASP_INFEASIBLE` (jaws: width over 0.11 m; cup: over 6.1 kg or a handled part; two arms: a part shorter
+than 0.8 m).
+
+**Planner.** `GET /sup/plan` returns the shortest such sequence from the ledger. The goal-directed policy
+(`demos.goal_run`, the page's Run job) follows it and re-plans after every change.
+
+**Persistence.** The goal and its work orders (seams, with their progress) are saved with the ledger, so a restart
+resumes the job.
+
+**Events:** `EVT_GOAL_SET`, `EVT_GOAL_REACHED`, `EVT_GOAL_CLEARED`, `EVT_GOAL_DROPPED`, `EVT_ZONE_NARROWED` (a two-arm
+zone lock whose other arm let go narrows to the arm still holding).
+
+## 9c. Safety additions after the review (30 Nov) and skill registration
+
+| what | behaviour | code |
+|---|---|---|
+| stale sensors | state or I/O image older than `STALE_S` (3 s for the simulator, whose gaps reach 1.5 s; `--stale-s`; the largest gap seen is `metrics.sensor_age_max_s`): new skills are refused `NO_SENSORS` (with the ages), the cell suspends `SENSORS_STALE`, and resume is refused until data is fresh | `core.STALE_S`, `adapter.age()/io_age()` |
+| recovery during a suspend | every recovery command checks the mode; a suspend fails the recovery (`SUSPENDED_DURING_RECOVERY`, arms stay in FAULT); resume waits for a recovery in flight (`RECOVERY_STILL_STOPPING`) | `core._rcmd`, `core.recovering` |
+| restart | on a restart from the saved ledger, an arm whose body is inside a zone gets that zone's lock and goes to FAULT (`EVT_RESTART_IN_ZONE`); recovery takes it to its park, then the watcher frees the zone | `core._restart_zones` |
+| completion during a suspend | the skill completes, but the part it moved stays stale for resume to reconcile | `core._finish_ok` |
+| the HTTP API | a foreign Host or Origin is refused (403), a POST body must be JSON (415), CORS only for local origins; not authentication | `server.make_handler` |
+
+**Skill registration** (`GET /sup/skills`, `POST /sup/skills {spec} | {remove: name}`): a single-arm skill as data
+(arm, from/to place, tool, steps with positions fixed or relative to the part or target). Refused with
+`BAD_SKILL`, `NAME_TAKEN`, `OTHER_ARM`, `UNKNOWN_STEP`, `NOT_REACHED`, `NO_CAPABILITY`, `VERIFY_MISSING`,
+`UNREACHABLE` or `PROOF_FAILED` (every job of the scene is re-proved with it). Accepted: stored per scene
+(`supervisor/state/skills.json`), the net version changes, the cell net reloads over the cell as it is. The arcs are
+the generator's, never the spec's. Details in `CELL_NET.md` §7.
+
 ## 10. Recipes in this version
 
 | Recipe | Scenario | Zone |
@@ -243,6 +309,9 @@ New failure codes: `INTERCEPT_MISSED`, `INTERCEPT_TIMEOUT`, `PROCESS_PAUSE`, `PR
 | `s1_beam` | beam: stand pair 1 → both arms, soft follower → stand pair 2 | `S`: x ±0.75, y −0.9…0.9, z < 1.0 |
 | `s3_sort` (scene s3_sort) | camera → belt-frame tokens → lane allocation → suction intercept → class bins | `C`: the belt, x ±0.3, z < 1.2 (shared) |
 | `s4_seal` (scene s4_process) | tray: A picks, presents; B seals 4 edges, A indexes between; A places it out | `P`: B's process volume, x 0.1…0.5 |
+| `cell:default` (generated, the default) | any job over the default cell: `s2`, `s1`, `s1s2`, `restore`, or a posted goal | `STAND1`, `STAND2`: over each shared stand, x ±0.55, y ±0.30 |
+| `cell:s4_process` (generated) | job `seal` | `SEAL`: as `P` |
+| `cell:s3_sort` (generated) | job `sort` (bins by class) | `C`: the belt |
 
 Known limits of v0.2: parts are assumed level with yaw 0 in the plan; one suction cup per arm; the zone check samples
 the TCP and wrist, not whole links (the simulator's own planner still refuses link collisions); telemetry is polled

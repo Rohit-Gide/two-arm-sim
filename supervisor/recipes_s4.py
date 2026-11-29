@@ -19,25 +19,26 @@ from .petri import Arc, Out
 from .world import S4 as W
 
 
-def tray_pick_steps(p):
+def tray_pick_steps(p, arm="a", park=None):
+    """Take a part by its handle (grasp_local above its centre). The cell net passes the arm and a park to end at."""
     g = [p["pos"][0], p["pos"][1], p["pos"][2] + p.get("grasp_local", [0, 0, 0.055])[2]]
     w = p.get("grasp_width", 0.05)
     return [
         ("phase", F.APPROACH),
-        ("grip", "a", "open", None),
-        ("pose", "a", [g[0], g[1], g[2] + 0.30], 0.0, 0.5),
-        ("line", "a", g, 0.0, 0.15),
+        ("grip", arm, "open", None),
+        ("pose", arm, [g[0], g[1], g[2] + 0.30], 0.0, 0.5),
+        ("line", arm, g, 0.0, 0.15),
         ("phase", F.ACTION),
-        ("grip", "a", "close", 500.0),
+        ("grip", arm, "close", 500.0),
         ("phase", F.VERIFY),
-        ("verify_grasp", "a", w, 500.0),
-        ("payload", "a", p["mass"]),
-        ("custody", "a", {"width": w, "force": 500.0}),
-        ("line", "a", [g[0], g[1], g[2] + 0.03], 0.0, 0.05),
-        ("verify_weight", ["a"], K.GRIPPER_KG + p["mass"]),
+        ("verify_grasp", arm, w, 500.0),
+        ("payload", arm, p["mass"]),
+        ("custody", arm, {"width": w, "force": 500.0}),
+        ("line", arm, [g[0], g[1], g[2] + 0.03], 0.0, 0.05),
+        ("verify_weight", [arm], K.GRIPPER_KG + p["mass"]),
         ("phase", F.RETREAT),
-        ("line", "a", [g[0], g[1], g[2] + 0.30], 0.0, 0.15),
-    ]
+        ("line", arm, [g[0], g[1], g[2] + 0.30], 0.0, 0.15),
+    ] + ([("pose", arm, park, 0.0, 0.4)] if park else [])
 
 
 def present_steps(p):
@@ -62,26 +63,28 @@ def dispense_steps(p, s):
     ]
 
 
-def tray_place_steps(p):
-    st = W.stations["table_out"]
+def tray_place_steps(p, station="table_out", arm="a", park=None, world=None):
+    """Put a handled part down on `station`, turned as it was indexed (90 degrees a side)."""
+    Wd = world or W
+    st = Wd.stations[station]
     gz = st["top"] + p["size"][2] / 2 + p.get("grasp_local", [0, 0, 0.055])[2]
     g = [st["xy"][0], st["xy"][1], gz + 0.004]
-    yaw = 90.0 * p.get("side", 0)
+    yaw = float(p.get("index_deg") or 90.0) * (p.get("side") or 0)      # the cell net sets index_deg (360 / sides)
     return [
         ("phase", F.APPROACH),
-        ("pose", "a", [g[0], g[1], g[2] + 0.30], yaw, 0.35),
-        ("verify_clear", "table_out"),
-        ("line", "a", g, yaw, 0.12),
+        ("pose", arm, [g[0], g[1], g[2] + 0.30], yaw, 0.35),
+        ("verify_clear", station),
+        ("line", arm, g, yaw, 0.12),
         ("phase", F.ACTION),
-        ("custody", "a", None),
-        ("grip", "a", "open", None),
+        ("custody", arm, None),
+        ("grip", arm, "open", None),
         ("phase", F.VERIFY),
-        ("verify_release", "a"),
-        ("payload", "a", 0.0),
-        ("verify_presence", "table_out", True),
+        ("verify_release", arm),
+        ("payload", arm, 0.0),
+        ("verify_presence", station, True),
         ("phase", F.RETREAT),
-        ("line", "a", [g[0], g[1], g[2] + 0.30], yaw, 0.3),
-        ("pose", "a", W.parks["a"], 0.0, 0.6),
+        ("line", arm, [g[0], g[1], g[2] + 0.30], yaw, 0.3),
+        ("pose", arm, park or Wd.parks[arm], 0.0, 0.6),
     ]
 
 

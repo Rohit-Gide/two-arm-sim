@@ -65,6 +65,10 @@ class Recipe:
     on_tick: Callable = None        # on_tick(sup): recipe-specific supervision every tick (camera tracking ...)
     skel_internal: list = field(default_factory=list)   # (name, cons, prod[, inhib]) supervisor-internal, for analysis
     skel_initial: list = field(default_factory=list)    # extra (place, count) for the analysis (e.g. parts on a belt)
+    parks: dict = None              # where this net's skills leave the arms (None: the world's parks)
+    cell: object = None             # the cell model a generated net was made from (cellnet.CellModel)
+    belt: dict = None               # a conveyor's settings derived by the cell net (window, stage, start_ahead_m)
+    allocate: object = None         # its own belt allocator (sup, conveyor, encoder): None = recipes_s3's by lane
 
 
 def _zone_tok(z, by=None):
@@ -268,6 +272,8 @@ REGISTRY = {"s2_handover": lambda: with_reentry(s2_handover()), "s1_beam": lambd
 
 
 def _register_scenes():
-    from . import recipes_s3, recipes_s4        # noqa: E402 (they import this module)
+    from . import cellnet, recipes_s3, recipes_s4        # noqa: E402 (they import this module)
     REGISTRY["s3_sort"] = lambda: with_reentry(recipes_s3.s3_sort())
     REGISTRY["s4_seal"] = lambda: with_reentry(recipes_s4.s4_seal())
+    for scene in WORLDS:                                  # the universal cell net of every scene, generated
+        REGISTRY[f"cell:{scene}"] = lambda scene=scene: with_reentry(cellnet.generate(scene))

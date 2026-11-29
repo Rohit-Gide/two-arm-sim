@@ -117,8 +117,10 @@ def on_tick(sup):
         if in_view and now - tok.get("seen", now) > STALE_S and tok["status"] == "verified":
             tok["status"] = "stale"
             sup.emit("EVT_TRACK_STALE", part=tok["part"], unseen_s=round(now - tok["seen"], 2))
-    # 3. allocation (the net's scheduler): by lane, only while the intercept is still feasible
-    for place, tok in list(net.find(_is_part)):
+    # 3. allocation (the net's scheduler). The cell net brings its own (cellnet.belt_allocate: whichever arm can
+    # take the part, its bin from the job's rule); this recipe allocates by lane, while the intercept is feasible
+    alloc = getattr(sup.recipe, "allocate", None)
+    for place, tok in ([] if alloc else list(net.find(_is_part))):
         if place != "BELT" or tok["status"] != "verified" or tok.get("n_seen", 0) < MIN_SEEN:
             continue
         arm = "a" if tok["pos0"][0] < 0 else "b"
@@ -127,6 +129,8 @@ def on_tick(sup):
             continue                                       # it will be gone before an arm can be there
         new = {**tok, "target_bin": W.extra["sort"][arm][tok["cls"]], "lane_arm": arm}
         net.apply("ALLOCATE", [(place, tok)], [(f"QUEUE@{arm}", new)], t_now=sup.now(), note=f"{tok['part']} -> {arm}")
+    if alloc:
+        alloc(sup, conv, s_now)
     # 4. bins and the catch bin: their sensors confirm what the ledger says is in them
     vio = sup.vio.read()
     for place, tok in net.find(_is_part):
@@ -170,8 +174,8 @@ def _audit_s3(sup, ext):
             if W.truth_at(tp, place[5:]):
                 ext["seen_bins"].add(tok["part"])
                 ext["sorted"] += 1
-                want = {v: k for arm in W.extra["sort"].values() for k, v in arm.items()}[place[5:]]
-                if cls_of.get(name) != want:
+                want = [c for c, bins in sort_rule(sup).items() if place[5:] in bins]
+                if cls_of.get(name) not in want:
                     ext["wrong_bin"] += 1
                     sup.emit("AUDIT_WRONG_BIN", part=tok["part"], bin=place[5:], truth_class=cls_of.get(name))
 
@@ -184,6 +188,24 @@ def _truth_classes(sup):
         return {}
     by_color = {v["color"]: v["cls"] for v in CATALOG.values() if "cls" in v}
     return {k: by_color.get(v["color"]) for k, v in parts.items()}
+
+
+def sort_rule(sup):
+    """{class: [bins]}: the job's rule when a sort goal is set, else the scene's (by arm, for the hand-written
+    recipe) or the cell net's default sort job."""
+    g = getattr(sup, "goal", None)
+    if g is not None and getattr(g, "sort", None):
+        return g.sort
+    if getattr(sup.recipe, "allocate", None):
+        from . import goals as G
+        for spec in G.JOBS.get(W.scene, {}).values():
+            if (spec.get("rules") or {}).get("sort"):
+                return spec["rules"]["sort"]
+    out = {}
+    for by_cls in W.extra["sort"].values():
+        for c, b in by_cls.items():
+            out.setdefault(c, []).append(b)
+    return out
 
 
 def stats(sup):
@@ -209,18 +231,19 @@ def check_intercept(sup, v, prm):
     pr = predict(sup, p["part"], K.Executor.HOVER_AHEAD_S)
     if pr is None:
         return "TRACK_LOST", {"part": p["part"]}
-    lo, hi = W.extra["window"][arm]
+    lo, hi = sup.belt_cfg("window")[arm]
     y = float(pr[0][1])
     if y < lo:                                             # it will have passed the window: nobody can take it
         return "INTERCEPT_INFEASIBLE", {"part": p["part"], "predicted_y": round(y, 3), "window": [lo, hi]}
-    if y > hi + 0.25:                                      # still far upstream: holding the shared zone that long
-        return "NOT_YET", {"part": p["part"], "predicted_y": round(y, 3), "window": [lo, hi]}   # would starve the other arm
+    if y > hi + (getattr(sup.recipe, "belt", None) or {}).get("start_ahead_m", 0.25):   # still far upstream: holding
+        return "NOT_YET", {"part": p["part"], "predicted_y": round(y, 3), "window": [lo, hi]}   # the shared zone that long
+        # would starve the other arm (the cell net starts only once the part is in reach: start_ahead_m 0)
     return None
 
 
 def pick_steps(arm, p, sup):
     pr = predict(sup, p["part"], K.Executor.HOVER_AHEAD_S)
-    lo, hi = W.extra["window"][arm]
+    lo, hi = sup.belt_cfg("window")[arm]
     guess = [float(pr[0][0]), min(max(float(pr[0][1]), lo), hi), pr[1] + K.CUP_OFF + K.Executor.HOVER_DZ] if pr else [0.0, 0.0, 1.0]
     return [
         ("phase", F.APPROACH),
@@ -236,7 +259,7 @@ def pick_steps(arm, p, sup):
         ("belt_hold", False),                                    # lifted clear: the belt runs again
         ("verify_weight", [arm], K.GRIPPER_KG + p["mass"]),
         ("phase", F.RETREAT),
-        ("pose", arm, W.extra["stage"][arm], 0.0, K.VAC_SPEED),
+        ("pose", arm, sup.belt_cfg("stage")[arm], 0.0, K.VAC_SPEED),
         ("zone_exit", arm),
     ]
 
