@@ -164,6 +164,20 @@ it). `supervisor/README.md` has the full command list and results.
   drivers must accept commands only from the supervisor's host.
 - **Registration scope.** Single-arm pick and place skills only; two-arm and process skills are next.
 
+**Known open issues** (from the pre-merge review; not fixed yet, so you do not need to report them):
+1. After a benign belt-pick failure, the arm's FSM goes to FAULT while the net returns it READY. The belt zone stays
+   locked until an operator recovers the arm.
+2. The dead-end look-ahead searches under the supervisor's lock, limited only by its state count. A large search
+   could stall the 20 Hz watches. Cut-off results are not cached.
+3. Conveyor commands are not checked against the mode or a belt hold.
+4. Bypass detection can be fooled by expectation credits left after a timed-out command, and an analog output
+   write logs no event.
+5. An invariant violation at the moment a skill starts suspends the cell but still returns ok. A completion that is
+   not enabled leaves its run stuck.
+6. Operator confirm accepts any place in any mode.
+7. `/sup/inject` (fault injection) is always on. It should sit behind a startup flag that a real cell never sets.
+8. Small cleanups: a misplaced docstring, unused variables, hand-built net clones, repeated constants.
+
 ## 7. Where this fits in GIDE
 
 GIDE's Physical AI and orchestrator decide what to do across many robot brands. This layer is the cell's **permission
@@ -199,8 +213,18 @@ proved, not coded into the net. That is the path from this simulator to many cel
 3. A recovery advisor: precomputed recovery sequences from the proofs, offered to the orchestrator after a failure.
    Every step still goes through the shield.
 4. A second robot model and a second adapter, to test transfer across embodiments.
-5. An offline test of every shield refusal; a trace export of every decision with its evidence.
+5. A trace export of every decision with its evidence (labelled data for skill refinement), and a side-by-side
+   timing of the same motions with and without the supervisor.
 6. A low-latency deployment form: the supervisor as a library, or behind IPC, next to the bridge.
+
+Later scope, already decided:
+- live fault injection during a run, with a recovery manager;
+- a fault-campaign runner;
+- a configuration-flip guard (an arm changing its IK configuration mid-path);
+- FANUC CAD meshes in the viewer;
+- a Rust port of the shield and the net, after development;
+- the GIDE interface;
+- real perception.
 
 ## 10. Where to read next (in this order)
 

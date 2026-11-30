@@ -195,7 +195,7 @@ The page's **Run job** button runs it on whatever job is set.
 - **A job that leaves other parts free to move has a very large state space.** S1+S2 with no order and every part
   free was cut off at 400 000 states. This is why `others: keep` is the default: a job owns its parts.
 
-## 7. Skill registration (`supervisor/registry.py`)
+## 7. Skill registration (`supervisor/cell/registry.py`)
 
 The net grows by registration, not by fusing nets at runtime. A skill learned or written elsewhere is submitted as data
 (`POST /sup/skills {spec}`; the spec format is in the module's docstring): one arm, where its part comes from and goes

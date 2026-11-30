@@ -196,7 +196,7 @@ hand and resting on nothing); "on a station" means lying there, even if loose ja
 
 ## 9a. Worlds and recipes per scene
 
-A **World** (`supervisor/world.py`) is what the supervisor knows about a scene before sensing: stations (fixture-top
+A **World** (`supervisor/cell/world.py`) is what the supervisor knows about a scene before sensing: stations (fixture-top
 or region sensor, one part or many), the named parts it must always account for, the layout hint, parks, and the
 product catalogue (SKU → size, mass, class, grasp geometry). A recipe names its scene; loading a recipe whose scene is
 not the simulator's is refused (`SCENE_MISMATCH`). The custody invariant covers the world's named parts, plus
