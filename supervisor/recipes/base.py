@@ -9,13 +9,13 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Callable
 
-from . import skills as K
-from .petri import Arc, Out
-from .world import DEFAULT as W0
-from .world import WORLDS  # noqa: F401  (re-exported for core and analysis)
+from ..execution import skills as K
+from ..engine.petri import Arc, Out
+from ..cell.world import DEFAULT as W0
+from ..cell.world import WORLDS  # noqa: F401  (re-exported for core and analysis)
 
 ARMS = ("a", "b")
-# The default cell (S1, S2). Kept under their old names; the source of truth is world.py.
+# The default cell (S1, S2). Kept under their old names; the source of truth is cell/world.py.
 PARKS = W0.parks
 STATIONS = {k: (v["xy"], v["top"], v["sensor"]) for k, v in W0.stations.items()}
 WORLD_PARTS = W0.parts
@@ -61,7 +61,7 @@ class Recipe:
     goal: Callable                  # goal(counts) -> bool, for the offline analysis
     notes: str = ""
     # `initial` holds only arms and zones: parts and station occupancy are the WORLD's, not the recipe's
-    scene: str = "default"          # the simulator scene (world.py) this recipe runs in
+    scene: str = "default"          # the simulator scene (cell/world.py) this recipe runs in
     on_tick: Callable = None        # on_tick(sup): recipe-specific supervision every tick (camera tracking ...)
     skel_internal: list = field(default_factory=list)   # (name, cons, prod[, inhib]) supervisor-internal, for analysis
     skel_initial: list = field(default_factory=list)    # extra (place, count) for the analysis (e.g. parts on a belt)
@@ -272,7 +272,8 @@ REGISTRY = {"s2_handover": lambda: with_reentry(s2_handover()), "s1_beam": lambd
 
 
 def _register_scenes():
-    from . import cellnet, recipes_s3, recipes_s4        # noqa: E402 (they import this module)
+    from ..cell import cellnet        # noqa: E402 (they import this module)
+    from . import s3 as recipes_s3, s4 as recipes_s4
     REGISTRY["s3_sort"] = lambda: with_reentry(recipes_s3.s3_sort())
     REGISTRY["s4_seal"] = lambda: with_reentry(recipes_s4.s4_seal())
     for scene in WORLDS:                                  # the universal cell net of every scene, generated

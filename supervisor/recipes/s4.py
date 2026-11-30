@@ -13,10 +13,10 @@ Coordinated motion is at milestone boundaries (Refinement A): A indexes, then B 
 """
 from __future__ import annotations
 
-from . import fsm as F
-from . import skills as K
-from .petri import Arc, Out
-from .world import S4 as W
+from ..engine import fsm as F
+from ..execution import skills as K
+from ..engine.petri import Arc, Out
+from ..cell.world import S4 as W
 
 
 def tray_pick_steps(p, arm="a", park=None):
@@ -103,7 +103,7 @@ def check_index(sup, v, prm):
 
 
 def s4_seal():
-    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
+    from .base import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
     Z = "P"
     zones = {Z: {"x": [0.1, 0.5], "y": [-0.4, 0.4], "z": [0.9, 1.35]}}
     seam_tok = lambda k: {"kind": "seam", "part": "tray", "side": k, "resume_from": 0.0}

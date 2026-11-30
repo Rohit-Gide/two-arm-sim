@@ -107,7 +107,7 @@ S4 = World("s4_process", S4_STATIONS, ["tray"], _s4_nominal,
            {"a": [-0.55, 0.35, 1.15], "b": [0.75, -0.35, 1.15]},
            tools={"fitted": {"a": "pneumatic", "b": "dispenser"}, "rack": {"a": ["vacuum"], "b": ["pneumatic"]}},
            extra=dict(present=[0.0, 0.0, 1.055], seam_inset=0.015, seam_trim=0.03, standoff=0.006,
-                      # the process point, for the generated cell net (cellnet.py): where, with which tool, how many
+                      # the process point, for the generated cell net (cell/cellnet.py): where, with which tool, how many
                       # sides. Who holds and who processes is derived from reach, grip and tools (holder= / processor=
                       # would restrict it, as an override)
                       process={"seal": dict(point=[0.0, 0.0, 1.055], tool="nozzle", sides=4,

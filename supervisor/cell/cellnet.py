@@ -1,6 +1,6 @@
 """The universal cell net: the Petri net of everything that is LEGAL in a cell, generated from the cell itself.
 
-A hand-written recipe (recipes.py) mixes two things: what is legal in this cell (zones, custody, station capacity,
+A hand-written recipe (recipes/) mixes two things: what is legal in this cell (zones, custody, station capacity,
 tools, interlocks) and one job's sequence (S2: table A -> stand 2 -> table B). Here they are separated:
 
   1. analyse the world: which stations each arm reaches (nominal IK at the grasp and transit poses), which are
@@ -15,7 +15,7 @@ tools, interlocks) and one job's sequence (S2: table A -> stand 2 -> table B). H
 
 The step builders, executor, ledger, FSMs, recovery and auditor are the same ones the hand-written recipes use.
 
-    python -m supervisor.cellnet [scene]      # the world analysis and the generated net, vs the hand-written recipes
+    python -m supervisor.cell.cellnet [scene] # the world analysis and the generated net, vs the hand-written recipes
 """
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ import numpy as np
 from twoarm import scene as TS
 from twoarm.tools import TOOLS
 
-from . import fsm as F
-from . import kin
-from . import skills as K
-from .petri import Arc, Out
+from ..engine import fsm as F
+from ..execution import kin
+from ..execution import skills as K
+from ..engine.petri import Arc, Out
 from .world import CATALOG, WORLDS, part_token
 
 ARMS = ("a", "b")
@@ -273,7 +273,7 @@ def from_park(m, arm, steps):
 
 
 def pick_steps(m, arm, station, cap, p, prm):
-    from .recipes_s4 import tray_pick_steps
+    from ..recipes.s4 import tray_pick_steps
     if cap == "cup":
         return from_park(m, arm, K.vac_pick_steps(arm, p, m.parks[arm]))
     if "grasp_local" in p:
@@ -282,7 +282,7 @@ def pick_steps(m, arm, station, cap, p, prm):
 
 
 def place_steps(m, arm, station, p, presented=False):
-    from .recipes_s4 import tray_place_steps
+    from ..recipes.s4 import tray_place_steps
     tgt = m.W.target(station, p)
     g = p.get("grasp") or {}
     if m.kind[station] == "bin":
@@ -361,7 +361,7 @@ def generate(scene, world=None, extra=None):
     """The cell net for `scene`, as a Recipe the supervisor loads like any other. `world`: a variant of the scene's
     world (other tools, other stations) to generate for instead; its zones are not cached. `extra`: registered skill
     specs to add (registry.py); by default the scene's stored ones (none for a variant world)."""
-    from .recipes import Recipe, SkillT, _generic_arm_skills, need
+    from ..recipes import Recipe, SkillT, _generic_arm_skills, need
     m = CellModel(world) if world is not None else model(scene)
     ckey = scene if world is None else None                 # a variant world: computed, never cached
     W = m.W
@@ -471,7 +471,7 @@ def generate(scene, world=None, extra=None):
     r.parks = m.parks
     r.cell = m
     if belt:
-        from . import recipes_s3
+        from ..recipes import s3 as recipes_s3
         r.on_tick = recipes_s3.on_tick
         r.belt, r.allocate = m.belt, belt_allocate
         r.skel_internal = [("ALLOCATE_A", {"BELT": 1}, {"QUEUE@a": 1}), ("ALLOCATE_B", {"BELT": 1}, {"QUEUE@b": 1}),
@@ -501,7 +501,7 @@ def _process_skills(m):
     (PLACE from PRESENTED). One set of these per (holder, processor) pair the world allows (CellModel.process
     roles), so the planner chooses who holds and who processes. Work orders (one token per side) come from the
     GOAL's process steps, not the net."""
-    from .recipes import SkillT, need
+    from ..recipes import SkillT, need
     out = []
     for name, pr in m.process.items():
         roles = pr["roles"]
@@ -619,7 +619,7 @@ def _belt_skills(m):
     the belt as one shared zone. Bins are ordinary place-only stations of the generated net."""
     if m.W.extra.get("belt_axis") is None:
         return []
-    from . import recipes_s3
+    from ..recipes import s3 as recipes_s3
     return [st for st in recipes_s3.s3_sort().skills if st.skill == "PICK_BELT"]
 
 
@@ -631,7 +631,7 @@ def belt_allocate(sup, conv, s_now):
         class may go to by the job's rule, and will still have the part in its window: the nearer arm of those,
         the most downstream part first. Its target bin is the first such bin of the rule.
     So which arm takes a part is decided when an arm can take it, not by the lane it landed in."""
-    from . import recipes_s3 as S3
+    from ..recipes import s3 as S3
     net, r = sup.net, sup.recipe
     m, win = r.cell, r.belt["window"]
     rule = S3.sort_rule(sup)
@@ -743,7 +743,7 @@ def _layout(m, skills):
 def compare(scene):
     """Every hand-written transition of this scene's recipes should have a generated counterpart (same skill, arms,
     station). Differences are listed: what the generated net adds, and anything it lacks."""
-    from .recipes import REGISTRY, _register_scenes
+    from ..recipes import REGISTRY, _register_scenes
     _register_scenes()
     gen = generate(scene)
     have = {(st.skill, tuple(sorted(st.arms)), st.station) for st in gen.skills}

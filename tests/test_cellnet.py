@@ -2,10 +2,11 @@
 proofs (supervisor/analysis.py), offline: no simulator, no supervisor server."""
 import pytest
 
-from supervisor import analysis, cellnet
-from supervisor import goals as G
+from supervisor import analysis
+from supervisor.cell import cellnet
+from supervisor.cell import goals as G
 from supervisor.recipes import REGISTRY, _register_scenes
-from supervisor.world import WORLDS
+from supervisor.cell.world import WORLDS
 
 _register_scenes()
 
@@ -177,7 +178,7 @@ class _Sup:
 
 
 def _belt_part(pid, cls, x, y):
-    from supervisor.world import CATALOG, SKU_OF_CLASS
+    from supervisor.cell.world import CATALOG, SKU_OF_CLASS
     sku = SKU_OF_CLASS[cls]
     return {"kind": "part", "part": pid, "sku": sku, "cls": cls, "mass": CATALOG[sku]["mass"],
             "size": list(CATALOG[sku]["size"]), "pos": [x, y, 0.79], "pos0": [x, y, 0.79], "s0": 0.0,
@@ -246,14 +247,14 @@ HIGH_PLACE = {"name": "A_PLACE_TABLE_A_HIGH", "arm": "a", "skill": "PLACE", "fro
     ({"from": "PART@table_b", "to": "HELD@a", "tool": "jaws"}, "NOT_REACHED"),
 ])
 def test_registration_refuses_a_skill_that_cannot_be_checked(change, reason):
-    from supervisor import registry
+    from supervisor.cell import registry
     with pytest.raises(registry.RegistrationError) as e:
         registry.register("default", {**HIGH_PLACE, **change}, jobs=["restore"], persist=False)
     assert e.value.reason == reason
 
 
 def test_a_registered_skill_is_proved_and_joins_the_net():
-    from supervisor import registry
+    from supervisor.cell import registry
     rep = registry.register("default", HIGH_PLACE, jobs=["s2", "restore"], persist=False)
     assert rep["ok"] and all(v["proved"] for v in rep["proofs"].values())
     r = cellnet.generate("default", extra=[HIGH_PLACE])

@@ -12,7 +12,7 @@ A skill learned or written elsewhere (the WAM, an engineer) is submitted as a sp
                ["verify_presence", "table_a", true], ["line", "a", {"at": "target", "dz": 0.3}, 0, 0.3]]}
 
 A position is [x, y, z] or {"at": "part" | "target", "dz": m}: the part's centre now, or where the part goes on the
-destination station (World.target), raised by dz. The step kinds are the executor's own (skills.py), minus anything
+destination station (World.target), raised by dz. The step kinds are the executor's own (execution/skills.py), minus anything
 that drives the other arm or the cell.
 
 What registration checks, in order (the first that fails refuses the skill with its reason code):
@@ -40,11 +40,11 @@ import re
 import threading
 from pathlib import Path
 
-from . import fsm as F
-from . import kin
-from .petri import Arc, Out
+from ..engine import fsm as F
+from ..execution import kin
+from ..engine.petri import Arc, Out
 
-FILE = Path(__file__).resolve().parent / "state" / "skills.json"
+FILE = Path(__file__).resolve().parents[1] / "state" / "skills.json"
 ARM_STEPS = {"pose", "line", "grip", "vacuum", "await_vent", "verify_grasp", "verify_vacuum", "verify_release",
              "payload", "custody", "lift", "verify_weight"}            # (kind, arm, ...): must be this skill's arm
 CELL_STEPS = {"phase", "verify_presence", "verify_clear"}               # read the cell, move nothing
@@ -107,7 +107,7 @@ def _steps_for(spec, m, p, station):
 def build(m, spec, taken=()):
     """The SkillT for a spec on cell model m, or RegistrationError (checks 1 to 4)."""
     from .cellnet import _check, _feasible, _held, _placed, _zone_arcs, from_park, swept_zones
-    from .recipes import SkillT, need
+    from ..recipes import SkillT, need
     name, arm = spec.get("name"), spec.get("arm")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]{2,63}", name):
         raise RegistrationError("BAD_SKILL", {"name": name, "hint": "A-Z, 0-9 and _, 3 to 64 characters"})
@@ -198,8 +198,9 @@ def register(scene, spec, jobs=None, persist=True):
 
 
 def _register(scene, spec, jobs, persist):
-    from . import analysis, cellnet, goals as G
-    from .recipes import with_reentry
+    from .. import analysis
+    from . import cellnet, goals as G
+    from ..recipes import with_reentry
     reg = _load()
     current = cellnet.generate(scene)
     st = build(cellnet.model(scene), spec, taken={s.name for s in current.skills})
@@ -225,8 +226,9 @@ def remove(scene, name, persist=True):
 
 
 def _remove(scene, name, persist):
-    from . import analysis, cellnet, goals as G
-    from .recipes import with_reentry
+    from .. import analysis
+    from . import cellnet, goals as G
+    from ..recipes import with_reentry
     reg = _load()
     left = [s for s in reg.get(scene, []) if s.get("name") != name]
     if len(left) == len(reg.get(scene, [])):

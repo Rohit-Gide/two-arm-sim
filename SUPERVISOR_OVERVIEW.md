@@ -54,7 +54,7 @@ carry, lost controller events, a stuck presence sensor, a zone conflict, a belt 
 ## 3. What it does today
 
 **Two ways to describe a job**
-1. **Hand-written recipes** (`supervisor/recipes*.py`): a Petri net per scenario, as a sequence: "table A → stand 2 →
+1. **Hand-written recipes** (`supervisor/recipes/`): a Petri net per scenario, as a sequence: "table A → stand 2 →
    table B". Small, readable, proven. They stay as templates.
 2. **The universal cell net** (`supervisor/cellnet.py`): the net of everything *legal* in a cell, generated from the
    cell itself. The generator works out:
@@ -110,7 +110,7 @@ git clone https://github.com/Rohit-Gide/two-arm-sim && cd two-arm-sim && git che
 python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python -m pytest tests -q                       # 60 offline tests: simulator, cell net, goals, registration, proofs
 python -m supervisor.analysis                   # the proofs (about 2 minutes)
-python -m supervisor.cellnet default            # what the generator derived for a cell, and the net it made
+python -m supervisor.cell.cellnet default       # what the generator derived for a cell, and the net it made
 ```
 
 Live (two terminals; pick a scene):
@@ -141,7 +141,7 @@ it). `supervisor/README.md` has the full command list and results.
   safety PLC.
 - **Real perception.** Part poses come from the simulator's sensors and a simulated camera, with noise but without
   the uncertainty of a real model.
-- **Other robots.** One arm model, through one adapter (`supervisor/adapter.py`). A vendor bridge is a second adapter
+- **Other robots.** One arm model, through one adapter (`supervisor/execution/adapter.py`). A vendor bridge is a second adapter
   with the same contract.
 - **Authentication.** The API accepts only local pages and hosts, but has no authentication. On a real cell the
   drivers must accept commands only from the supervisor's host.

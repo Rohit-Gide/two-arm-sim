@@ -14,7 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
-from . import analysis, cellnet, demos, goals, registry
+from . import analysis, demos
+from .cell import cellnet, goals, registry
 from .core import Supervisor
 from .recipes import REGISTRY
 

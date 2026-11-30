@@ -15,12 +15,12 @@ import threading
 import time
 import traceback
 
-from . import fsm as F
-from . import goals as G
-from . import kin
-from . import skills as K
-from .adapter import SimAdapter, SimRefused, VirtualIO
-from .petri import Arc, Net, Out, Transition
+from .engine import fsm as F
+from .cell import goals as G
+from .execution import kin
+from .execution import skills as K
+from .execution.adapter import SimAdapter, SimRefused, VirtualIO
+from .engine.petri import Arc, Net, Out, Transition
 from pathlib import Path
 
 from .recipes import ARMS, REGISTRY, WORLDS, _register_scenes
@@ -63,11 +63,11 @@ class Supervisor:
         self.external_reset = False
         self._persisted_n = -1
         self.recovering = set()                            # arms a recovery thread is moving
-        self.goal = self.planner = None                    # the job, as a goal over the net (goals.py)
+        self.goal = self.planner = None                    # the job, as a goal over the net (cell/goals.py)
         self._goal_spec, self._goal_reached = None, False
         self.adapter.wait_fresh(0, timeout=5.0)
         scene = (self.adapter.io() or {}).get("scene", "default")
-        recipe = recipe or f"cell:{scene}"                 # the scene's generated cell net (cellnet.py)
+        recipe = recipe or f"cell:{scene}"                 # the scene's generated cell net (cell/cellnet.py)
         world, src = self._read_ledger(scene)
         if world is not None and self._saved_goal:           # the job that was running: it resumes with the ledger
             self._goal_spec = self._saved_goal
@@ -382,7 +382,7 @@ class Supervisor:
 
     # ================================================================== recipe services
     def s3_predict(self, pid, ahead=0.0):
-        from . import recipes_s3
+        from .recipes import s3 as recipes_s3
         return recipes_s3.predict(self, pid, ahead)
 
     def belt_cfg(self, key):
@@ -1431,7 +1431,7 @@ class Supervisor:
                 "scene": self.W.scene,
                 "conveyor": (self.adapter.io() or {}).get("conveyor"),
                 "dispense": (self.adapter.io() or {}).get("dispense"),
-                "s3": __import__("supervisor.recipes_s3", fromlist=["stats"]).stats(self) if self.W.scene == "s3_sort" else None,
+                "s3": __import__("supervisor.recipes.s3", fromlist=["stats"]).stats(self) if self.W.scene == "s3_sort" else None,
             }
 
 

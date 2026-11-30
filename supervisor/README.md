@@ -18,7 +18,7 @@ python -m supervisor.server           # supervisor, http://127.0.0.1:8800  <- op
 python -m supervisor.demos all        # or: s2 | s1 | faults | f_weak_grip | ...  (also buttons on the page)
 python -m supervisor.demos cell_all   # the generated cell net: goal-driven jobs + every fault case on it
 python -m supervisor.analysis         # offline proofs: the hand-written recipes, and the cell net per job
-python -m supervisor.cellnet default  # the world analysis and the generated net, vs the hand-written recipes
+python -m supervisor.cell.cellnet default  # the world analysis and the generated net, vs the hand-written recipes
 ```
 
 **The universal cell net (step 1, [`docs/supervisor/CELL_NET.md`](../docs/supervisor/CELL_NET.md)).** The
@@ -57,19 +57,19 @@ python -m supervisor.server       # in each case
 
 | file | what |
 |---|---|
-| `petri.py` | coloured Petri net: typed tokens, variable binding, atomic firing, trace, invariants; offline reachability with inhibitor arcs |
-| `fsm.py` | the arm FSM (9 states, allowed transitions enforced) |
-| `adapter.py` | the only code that talks to the sim: sensor view vs ground truth, bypass and event-gap detection; virtual presence sensors |
-| `kin.py` | nominal kinematics for the shield's reach and zone dry-run |
-| `skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
-| `world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue | when GIDE is launched we connect object registry, real world zones we would define like, this is for depiction purpose.
+| `engine/petri.py` | coloured Petri net: typed tokens, variable binding, atomic firing, trace, invariants; offline reachability with inhibitor arcs |
+| `engine/fsm.py` | the arm FSM (9 states, allowed transitions enforced) |
+| `execution/adapter.py` | the only code that talks to the sim: sensor view vs ground truth, bypass and event-gap detection; virtual presence sensors |
+| `execution/kin.py` | nominal kinematics for the shield's reach and zone dry-run |
+| `execution/skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
+| `cell/world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue | when GIDE is launched we connect object registry, real world zones we would define like, this is for depiction purpose.
 below recipes mean that petrinets variations, recovery, fault detection, for defined scenerios like S1-S4(depicting real use cases)
-| `cellnet.py` | the universal cell net: world analysis (reach, shared stations, zones, parks, tools), generated skills, comparison with the recipes |
-| `registry.py` | skill registration: a skill as data, checked (reach, capability, verification, dry run) and every job re-proved before it joins the net |
-| `goals.py` | jobs as goals: spec, job guards, work orders, the search for the dead-end look-ahead and the planner; the jobs per scene |
-| `recipes.py` | S2 hand-over and S1 beam carry as Petri-net recipes (job templates); re-entry variants; the registry (with `cell:<scene>`) |
-| `recipes_s3.py` | S3: camera tracking in the belt frame, allocation, intercept guard, missed parts, S3 auditor |
-| `recipes_s4.py` | S4: tray pick/present/index/place, seam tokens, dispense with pause and resume |
+| `cell/cellnet.py` | the universal cell net: world analysis (reach, shared stations, zones, parks, tools), generated skills, comparison with the recipes |
+| `cell/registry.py` | skill registration: a skill as data, checked (reach, capability, verification, dry run) and every job re-proved before it joins the net |
+| `cell/goals.py` | jobs as goals: spec, job guards, work orders, the search for the dead-end look-ahead and the planner; the jobs per scene |
+| `recipes/base.py` | S2 hand-over and S1 beam carry as Petri-net recipes (job templates); re-entry variants; the registry (with `cell:<scene>`) |
+| `recipes/s3.py` | S3: camera tracking in the belt frame, allocation, intercept guard, missed parts, S3 auditor |
+| `recipes/s4.py` | S4: tray pick/present/index/place, seam tokens, dispense with pause and resume |
 | `core.py` | the supervisor: shield, runs, failure → FAULT, recovery, reconciliation, suspend/resume, zone watcher, auditor |
 | `analysis.py` | offline check: every reachable state, failures included, for invariant violations and traps; per job for the cell net (parts and tool classes unfolded, the look-ahead modelled) |
 | `server.py` | `/sup` API, live page, overlay, scenario runner, fault injection |
@@ -171,4 +171,4 @@ matching the cell.
 - One suction cup per arm; picks must be over the centre of mass.
 - S3 intercepts hover and descend; there is no line tracking (moving with the belt), hence the belt interlock.
 - S4 coordination is at milestone boundaries (A indexes, then B processes); no continuous coordinated path.
-- Telemetry is polled, not streamed. Unit tests for `petri.py`, `fsm.py`, `adapter.py` are still to write.
+- Telemetry is polled, not streamed. Unit tests for `engine/petri.py`, `engine/fsm.py`, `execution/adapter.py` are still to write.

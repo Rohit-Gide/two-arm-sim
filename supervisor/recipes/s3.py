@@ -19,10 +19,10 @@ import time
 
 import numpy as np
 
-from . import fsm as F
-from . import skills as K
-from .petri import Arc, Out
-from .world import CATALOG, S3 as W, SKU_OF_CLASS
+from ..engine import fsm as F
+from ..execution import skills as K
+from ..engine.petri import Arc, Out
+from ..cell.world import CATALOG, S3 as W, SKU_OF_CLASS
 
 ARMS = ("a", "b")
 TRACKED = ("BELT", "QUEUE@a", "QUEUE@b")
@@ -197,7 +197,7 @@ def sort_rule(sup):
     if g is not None and getattr(g, "sort", None):
         return g.sort
     if getattr(sup.recipe, "allocate", None):
-        from . import goals as G
+        from ..cell import goals as G
         for spec in G.JOBS.get(W.scene, {}).values():
             if (spec.get("rules") or {}).get("sort"):
                 return spec["rules"]["sort"]
@@ -296,7 +296,7 @@ def pick_fail(arm):
 
 # ------------------------------------------------------------------ the recipe
 def s3_sort():
-    from .recipes import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
+    from .base import Recipe, SkillT, _generic_arm_skills, _zone_tok, need
     Z = "C"
     zones = {Z: {"x": [-0.3, 0.3], "y": [-1.35, 1.35], "z": [0.0, 1.2]}}
     skills = []

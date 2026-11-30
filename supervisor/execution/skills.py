@@ -28,7 +28,7 @@ import numpy as np
 from twoarm import robot as R
 from twoarm import scene as TS
 
-from . import fsm as F
+from ..engine import fsm as F
 from . import kin
 from .adapter import SimRefused
 

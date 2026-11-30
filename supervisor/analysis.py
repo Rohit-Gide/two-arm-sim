@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import sys
 
-from .petri import explore, product_safe
+from .engine.petri import explore, product_safe
 from twoarm.tools import TOOLS
 
 from .recipes import ARMS, REGISTRY, WORLDS, _register_scenes
@@ -171,7 +171,7 @@ def check(recipe):
 
 # ================================================================== the generated cell nets, per job
 def jobs_of(recipe_name):
-    from .goals import JOBS
+    from .cell.goals import JOBS
     return list(JOBS.get(recipe_name.split(":", 1)[1], {}))
 
 
@@ -181,8 +181,8 @@ def check_cell(scene, job=None, limit=400000, recipe=None):
     Explore every reachable state, including failures, recoveries and reconciliation: invariants in every state,
     and no trap (a state from which the job can no longer be finished). Parts that come from a camera (S3) keep the
     uncoloured check of check()."""
-    from . import goals as G
-    from .cellnet import PICK_KINDS, SINGLE_ARM_KG, model
+    from .cell import goals as G
+    from .cell.cellnet import PICK_KINDS, SINGLE_ARM_KG, model
     r = recipe or REGISTRY[f"cell:{scene}"]()          # recipe: a candidate net (a skill being registered)
     W = WORLDS[scene]
     if W.dynamic:

@@ -1,6 +1,6 @@
 # The universal cell net and jobs as goals (step 1)
 
-A hand-written recipe (`supervisor/recipes*.py`) mixes two things:
+A hand-written recipe (`supervisor/recipes/`) mixes two things:
 
 - **legality**: zones, custody, station capacity, tools, interlocks. These are true for any job in this cell.
 - **one job's sequence**: S2 is "table A → stand 2 → table B", and B may only pick at stand 2. That is true for one job.
@@ -16,11 +16,11 @@ The cell net separates them:
 | planner | `goals.Planner` (`GET /sup/plan`) | the shortest sequence of skills from the ledger to the goal: the same search the look-ahead uses |
 
 The hand-written recipes stay as proven job templates. Every one of their transitions has a generated counterpart
-(`python -m supervisor.cellnet` prints the comparison, and a test checks it).
+(`python -m supervisor.cell.cellnet` prints the comparison, and a test checks it).
 
 ## 1. World analysis
 
-The world analysis uses nominal kinematics only, as on a real cell (`kin.py`, the controller's model).
+The world analysis uses nominal kinematics only, as on a real cell (`execution/kin.py`, the controller's model).
 
 - **Reach.** An arm reaches a station if IK exists, tool down, at the grasp height (top + 0.03 m) and at the transit
   height (1.10 m). For a bin, the check is at its drop height. In the default cell, table A is A's only, table B is
@@ -40,7 +40,7 @@ The world analysis uses nominal kinematics only, as on a real cell (`kin.py`, th
   - a holder reaches the point tool-down and can grip an accepted part with a tool it can have;
   - a processor is another arm that can have the process tool and reaches the edge facing it.
 
-  In S4 that gives A holds and B seals (A has no nozzle; `python -m supervisor.cellnet s4_process` prints why each
+  In S4 that gives A holds and B seals (A has no nozzle; `python -m supervisor.cell.cellnet s4_process` prints why each
   role is or is not possible). A scene may restrict the roles (`holder=` / `processor=`), as an override.
 - **The belt (S3).** Each arm's intercept window is the longest stretch of the belt where its cup reaches both lanes
   at the contact and hover heights of every part class, less 5 cm, inside the camera's view: −0.825…0.825 m for both

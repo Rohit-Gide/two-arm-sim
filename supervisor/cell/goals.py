@@ -27,7 +27,7 @@ from __future__ import annotations
 import collections
 import copy
 
-from .petri import Net
+from ..engine.petri import Net
 from .world import CATALOG
 
 RUN_ID = -1
@@ -494,7 +494,7 @@ def tool_token(arm, tool, slot=None):
 def offline_net(recipe, world, parts=None):
     """The net core.load builds, from the world's layout hint and tools instead of the sensors: every station free
     unless a part is on it, the scene's tools fitted and racked."""
-    from .petri import Arc, Out, Transition
+    from ..engine.petri import Arc, Out, Transition
     net = Net()
     for a in ("a", "b"):
         net.add_place(f"READY@{a}")
