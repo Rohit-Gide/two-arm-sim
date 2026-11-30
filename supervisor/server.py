@@ -72,7 +72,13 @@ def _hostname(v):
     """The host part of a Host header or an Origin URL ('127.0.0.1:8800', 'http://localhost:8700')."""
     if not v:
         return None
-    v = urlparse(v).hostname if "://" in v else v.rsplit(":", 1)[0] if v.count(":") == 1 else v
+    if "://" in v:
+        v = urlparse(v).hostname
+    elif v.startswith("["):                                  # IPv6: [::1] or [::1]:8800, and nothing else after it
+        host, end, port = v[1:].partition("]")
+        v = host if end and (not port or (port[0] == ":" and port[1:].isdecimal())) else None
+    elif v.count(":") == 1:
+        v = v.rsplit(":", 1)[0]
     return (v or "").strip("[]").lower() or None
 
 

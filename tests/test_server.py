@@ -78,14 +78,14 @@ PROP = {"arm": "a", "skill": "HOME"}
 
 
 # ------------------------------------------------------------------ the guard
-@pytest.mark.parametrize("host", ["127.0.0.1:8800", "localhost:8800", "LOCALHOST", "[::1]", pytest.param(
-    "[::1]:8800", marks=pytest.mark.xfail(strict=True, reason="known: _hostname does not split the port off an IPv6 Host"))])
+@pytest.mark.parametrize("host", ["127.0.0.1:8800", "localhost:8800", "LOCALHOST", "[::1]", "[::1]:8800"])
 def test_this_machines_names_are_allowed(web, host):
     assert web("POST", "/sup/propose", PROP, host=host).status == 200
 
 
 @pytest.mark.parametrize("method,path,body", [("POST", "/sup/propose", PROP), ("GET", "/sup/state", None), ("GET", "/", None)])
-@pytest.mark.parametrize("host", ["evil.example:8800", "evil.example", "127.0.0.1.evil.example", "localhost.evil.example:8800"])
+@pytest.mark.parametrize("host", ["evil.example:8800", "evil.example", "127.0.0.1.evil.example", "localhost.evil.example:8800",
+                                  "[::1].evil.example", "[::1]evil.example:8800", "[::1]:evil", "[::1", "[::2]:8800", "evil@[::1]:8800"])
 def test_another_host_is_refused(web, method, path, body, host):                 # DNS rebinding
     r = web(method, path, body, host=host)
     assert r.status == 403 and r.json["error"] == "host_not_allowed" and not web.sup.calls

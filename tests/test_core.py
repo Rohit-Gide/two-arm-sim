@@ -196,10 +196,9 @@ def test_an_accepted_skill_takes_its_tokens(sup):
     assert not sup.net.check_invariants()
 
 
-@pytest.mark.xfail(strict=True, reason="known: refused, but as TOOL_NOT_FITTED: the running skill holds the tool's token")
 def test_a_tool_in_use_is_not_reported_as_not_fitted(sup):
-    assert sup.propose(PICK)["ok"]
-    assert sup.propose(PICK)["reason"] != "TOOL_NOT_FITTED"
+    assert sup.propose(PICK)["ok"]                               # the running skill holds the tool's token
+    assert sup.propose(PICK)["reason"] == "NOT_ENABLED"
 
 
 def test_a_place_holds_the_zone_until_it_is_done(sup):

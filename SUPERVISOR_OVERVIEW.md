@@ -108,7 +108,7 @@ Requirements: Python 3.10+, the repository's `requirements.txt` (MuJoCo, numpy).
 ```bash
 git clone https://github.com/Rohit-Gide/two-arm-sim && cd two-arm-sim && git checkout dhawan
 python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
-python -m pytest tests -q                       # 172 offline tests: simulator, shield, HTTP guard, cell net, goals, registration, proofs
+python -m pytest tests -q                       # 190 offline tests: simulator, shield, HTTP guard, cell net, goals, registration, proofs
 python -m supervisor.analysis                   # the proofs (about 2 minutes)
 python -m supervisor.cell.cellnet default       # what the generator derived for a cell, and the net it made
 ```

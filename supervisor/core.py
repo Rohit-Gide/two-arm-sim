@@ -502,7 +502,9 @@ class Supervisor:
                 self.fsm[a].skill = skill
             self.emit("EVT_WAIT_PERMIT", arms=arms, skill=skill, missing=missing)
             return {"ok": True, "queued": True, "wait": entry["id"], "missing": missing}
-        if all(any(p.startswith("TOOL@") for p in m.get("missing", [])) for m in missing.values()):
+        lacks = [m.get("missing", []) for m in missing.values()]        # a running skill holds its arm's tool token: an
+        busy_arm = any(p.startswith("READY@") for m in lacks for p in m)    # arm that is not READY may well have the tool
+        if not busy_arm and all(any(p.startswith("TOOL@") for p in m) for m in lacks):
             fitted = {a: (self.adapter.sensors() or {"arms": {}})["arms"].get(a, {}).get("tool") for a in arms}
             return {"ok": False, "reason": "TOOL_NOT_FITTED",
                     "detail": {"needs": [st.meta.get("needs") for st in cands], "fitted": fitted,
