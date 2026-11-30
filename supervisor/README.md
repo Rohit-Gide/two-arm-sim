@@ -53,6 +53,8 @@ recipe for that scene):
 python -m supervisor.server       # in each case
 ```
 
+Screenshots of the page in each scenario: [`docs/screenshots/`](../docs/screenshots/README.md).
+
 ## Files
 
 | file | what |
@@ -170,4 +172,5 @@ matching the cell.
 - One suction cup per arm; picks must be over the centre of mass.
 - S3 intercepts hover and descend; there is no line tracking (moving with the belt), hence the belt interlock.
 - S4 coordination is at milestone boundaries (A indexes, then B processes); no continuous coordinated path.
-- Telemetry is polled, not streamed. Unit tests for `engine/petri.py`, `engine/fsm.py`, `execution/adapter.py` are still to write.
+- Telemetry is polled, not streamed. `core.py` and `server.py` have offline tests (`tests/test_core.py`, `tests/test_server.py`);
+  unit tests for `engine/petri.py`, `engine/fsm.py`, `execution/adapter.py` are still to write.
