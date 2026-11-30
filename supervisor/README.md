@@ -62,8 +62,7 @@ python -m supervisor.server       # in each case
 | `execution/adapter.py` | the only code that talks to the sim: sensor view vs ground truth, bypass and event-gap detection; virtual presence sensors |
 | `execution/kin.py` | nominal kinematics for the shield's reach and zone dry-run |
 | `execution/skills.py` | skill_id → step list (APPROACH / ACTION / VERIFY / RETREAT), dry-run, executor with custody watchdog and multi-sensor verification |
-| `cell/world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue | when GIDE is launched we connect object registry, real world zones we would define like, this is for depiction purpose.
-below recipes mean that petrinets variations, recovery, fault detection, for defined scenerios like S1-S4(depicting real use cases)
+| `cell/world.py` | per-scene world: stations, named parts, layout hint, parks, product catalogue |
 | `cell/cellnet.py` | the universal cell net: world analysis (reach, shared stations, zones, parks, tools), generated skills, comparison with the recipes |
 | `cell/registry.py` | skill registration: a skill as data, checked (reach, capability, verification, dry run) and every job re-proved before it joins the net |
 | `cell/goals.py` | jobs as goals: spec, job guards, work orders, the search for the dead-end look-ahead and the planner; the jobs per scene |

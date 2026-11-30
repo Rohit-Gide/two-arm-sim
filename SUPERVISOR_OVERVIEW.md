@@ -1,6 +1,6 @@
 # The supervisor on two-arm-sim: what it is, how to try it, where it is going
 
-Branch `dhawan/testing`. For peers reviewing the branch: what this layer does, why it exists, how to run it, what it does
+Branch `dhawan`. For peers reviewing the branch: what this layer does, why it exists, how to run it, what it does
 today and what it does not, and the next steps. The design detail is in `docs/supervisor/` (links at the end).
 
 ## 1. Why: deterministic execution under a Physical AI
@@ -106,7 +106,7 @@ supervisor then:
 Requirements: Python 3.10+, the repository's `requirements.txt` (MuJoCo, numpy). From a clone:
 
 ```bash
-git clone https://github.com/Rohit-Gide/two-arm-sim && cd two-arm-sim && git checkout dhawan/testing
+git clone https://github.com/Rohit-Gide/two-arm-sim && cd two-arm-sim && git checkout dhawan
 python -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python -m pytest tests -q                       # 60 offline tests: simulator, cell net, goals, registration, proofs
 python -m supervisor.analysis                   # the proofs (about 2 minutes)
