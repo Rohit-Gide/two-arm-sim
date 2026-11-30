@@ -1,7 +1,7 @@
 # The supervisor on two-arm-sim: what it is, how to try it, where it is going
 
 Branch `dhawan`. For peers reviewing the branch: what this layer does, why it exists, how to run it, what it does
-today and what it does not, and the next steps. The design detail is in `docs/supervisor/` (links at the end).
+today and what it does not, and the next steps. The design detail is in `docs/supervisor/` (links in section 10).
 
 ## 1. Why: deterministic execution under a Physical AI
 
@@ -34,7 +34,23 @@ The software layer decides deterministically (the same ledger and proposal alway
 custody. It is **not** a certified safety function: life safety stays with the controller's DCS and the safety PLC,
 whose zones should enclose this layer's zones.
 
-## 2. The cell and the four scenarios
+## 2. What this merge explains
+
+1. **The cell first, then the job.** The supervisor reads the cell and works out the rules: who reaches what, which
+   zones are shared, where the parks are, what each tool can do, who can hold and who can process. From that it
+   generates one net of everything that is **legal** in the cell (the universal cell net).
+2. **A job is a goal, not a script.** We say where each part must end up, through which stations, after which
+   process steps and in which order. The planner finds the steps; the shield refuses anything that breaks the job
+   or leads to a dead end.
+3. **The architecture stays fixed; the registry grows.** New skills are registered as data, checked, and every job
+   is re-proved before the skill can run. Nothing new is hard-coded into the net.
+4. **The tokens always match the real cell.** Every result is verified against sensors before the ledger moves.
+   Lost parts, bypasses, lost events and stale sensor data are caught, and the cell suspends, reconciles from the
+   sensors and recovers.
+5. **Proven, not only tested.** For every job, every reachable state is checked offline, including failures and
+   recovery: zone exclusion, custody, station capacity and no trap.
+
+## 3. The cell and the four scenarios
 
 Two FANUC M-20i style arms (20 kg payload) face each other across a shared middle. The simulator (`twoarm/`, MuJoCo)
 models joints, payloads, grippers and a suction cup, presence sensors with delay and noise, valve lag, tool racks and
@@ -51,12 +67,12 @@ document's benchmark cases:
 Fault cases: weak grip, vacuum leak, someone driving an arm past the supervisor, a motor tripping in a stiff two-arm
 carry, lost controller events, a stuck presence sensor, a zone conflict, a belt rush, and a pressure drop mid-seam.
 
-## 3. What it does today
+## 4. What it does today
 
 **Two ways to describe a job**
 1. **Hand-written recipes** (`supervisor/recipes/`): a Petri net per scenario, as a sequence: "table A → stand 2 →
    table B". Small, readable, proven. They stay as templates.
-2. **The universal cell net** (`supervisor/cellnet.py`): the net of everything *legal* in a cell, generated from the
+2. **The universal cell net** (`supervisor/cell/cellnet.py`): the net of everything *legal* in a cell, generated from the
    cell itself. The generator works out:
    - which stations each arm reaches (nominal inverse kinematics), which are shared, the zones over them, and parks
      outside every zone;
@@ -68,7 +84,7 @@ carry, lost controller events, a stuck presence sensor, a zone conflict, a belt 
    reach, the process and belt skills, and tool changes. The S2 hand-over is written nowhere: it follows from the
    fact that no arm reaches both tables.
 
-**Jobs as goals** (`supervisor/goals.py`): a job says where parts must end up, through which stations, after which
+**Jobs as goals** (`supervisor/cell/goals.py`): a job says where parts must end up, through which stations, after which
 process steps, in which order (`{"parts": {"bar": {"to": "table_b", "via": ["stand_2"]}}, "order": [...]}`), or, for
 parts from a camera, which bins each class may go to. Any planner may then propose any sequence. The shield refuses:
 - what breaks the job: a part outside the job, the wrong order, a route not followed, a process not finished;
@@ -82,7 +98,7 @@ after every failure.
 failures, recoveries and reconciliation. In every state: zone mutual exclusion, one owner per arm, custody of each part,
 station capacity; and no trap (no state from which the job can no longer be finished). All pass (72 to 61 232 states per job).
 
-**Skill registration** (`supervisor/registry.py`, `POST /sup/skills`): a new skill (a new path, under another name,
+**Skill registration** (`supervisor/cell/registry.py`, `POST /sup/skills`): a new skill (a new path, under another name,
 for a move the cell already allows) is submitted as data. It is refused with a reason code if:
 - it is not reached or the arm cannot have its tool;
 - it drives the other arm;
@@ -101,7 +117,7 @@ supervisor then:
 - reconciles the ledger from the sensors before it resumes;
 - recovers faulted arms to their parks.
 
-## 4. Try it
+## 5. Try it
 
 Requirements: Python 3.10+, the repository's `requirements.txt` (MuJoCo, numpy). From a clone:
 
@@ -116,8 +132,9 @@ python -m supervisor.cell.cellnet default       # what the generator derived for
 Live (two terminals; pick a scene):
 
 ```bash
-python -m twoarm.server --scene default         # the simulator and its viewer: http://127.0.0.1:8700
-python -m supervisor.server                     # the supervisor and its page: http://127.0.0.1:8800
+./run.sh                                        # the simulator and its viewer: http://127.0.0.1:8700
+                                                #   (./run.sh --scene s3_sort | s4_process for the other cells)
+python3 -m supervisor.server                    # the supervisor and its page: http://127.0.0.1:8800
 ```
 
 On the supervisor page, choose a job in the Job card (`s2`, `s1`, `s1s2`, `restore`; `seal` in s4_process; `sort`
@@ -132,7 +149,7 @@ python -m supervisor.demos s2                   # one scenario; `all`, `cell_all
 The scripts stand in for the Physical AI: they only propose, through the same API a planner would use (`GET /sup` lists
 it). `supervisor/README.md` has the full command list and results.
 
-## 5. What it does not do yet
+## 6. What it does not do yet
 
 - **Real time.** Python over HTTP polling at 30 Hz: a decision takes a few milliseconds, and the look-ahead can add
   tens of milliseconds and has no time budget yet. Production needs an in-process library or low-latency IPC, and a
@@ -147,7 +164,7 @@ it). `supervisor/README.md` has the full command list and results.
   drivers must accept commands only from the supervisor's host.
 - **Registration scope.** Single-arm pick and place skills only; two-arm and process skills are next.
 
-## 6. Where this fits in GIDE
+## 7. Where this fits in GIDE
 
 GIDE's Physical AI and orchestrator decide what to do across many robot brands. This layer is the cell's **permission
 and custody service** between them and the robot bridge. It answers at every skill boundary: may this start now, where
@@ -160,7 +177,7 @@ is everything, did it really happen. It gives the AI:
 The architecture stays fixed while the **registry** grows: new skills, objects and processes are registered and
 proved, not coded into the net. That is the path from this simulator to many cells and robot types.
 
-## 7. Status against the plan (the architecture document's "move ahead" steps)
+## 8. Status against the plan (the architecture document's "move ahead" steps)
 
 | step | status |
 |---|---|
@@ -173,7 +190,7 @@ proved, not coded into the net. That is the path from this simulator to many cel
 | 9 real hardware | later |
 | 10-11 the gate on any robot and process, the registry growing for GIDE's orchestrators | the direction |
 
-## 8. Next steps
+## 9. Next steps
 
 1. Bound the look-ahead by time and run it outside the supervisor's lock. Settle whether a cut-off search refuses or
    allows the move.
@@ -185,12 +202,12 @@ proved, not coded into the net. That is the path from this simulator to many cel
 5. An offline test of every shield refusal; a trace export of every decision with its evidence.
 6. A low-latency deployment form: the supervisor as a library, or behind IPC, next to the bridge.
 
-## 9. Where to read next
+## 10. Where to read next (in this order)
 
-| file | what |
-|---|---|
-| `docs/supervisor/CONTRACT.md` | the contract between the AI, the supervisor and the cell: endpoints, reason codes, tokens, FSM, recovery |
-| `docs/supervisor/CELL_NET.md` | the universal cell net, goals, the planner and look-ahead, the proofs, registration |
-| `supervisor/README.md` | commands, files, results tables |
-| `supervisor/core.py` | the supervisor itself |
-| `docs/EXTENSIONS.md` | what was added to the simulator (sensors, suction, tools, signals, scenes) |
+| # | file | what |
+|---|---|---|
+| 1 | `docs/supervisor/CONTRACT.md` | the contract between the AI, the supervisor and the cell: endpoints, reason codes, tokens, the 7-state FSM, guards, recovery, integrity monitors |
+| 2 | `docs/EXTENSIONS.md` | what was added to the simulator for it: sensors with delay and noise, suction, tools and tool change, FANUC-style I/O, the S3 belt and camera, the S4 dispenser |
+| 3 | `docs/supervisor/CELL_NET.md` | the universal cell net, goals, the planner and look-ahead, the proofs, skill registration |
+| | `supervisor/README.md` | commands, files, results tables |
+| | `supervisor/core.py` | the supervisor itself |
