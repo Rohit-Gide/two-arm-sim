@@ -79,6 +79,7 @@ import { STLLoader } from "three/addons/loaders/STLLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 import { toCreasedNormals } from "three/addons/utils/BufferGeometryUtils.js";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+import { cell } from "./cell.js";      // (extension) fitted tools, racks, cabinets, fence, stack light
 
 const $ = (s) => document.querySelector(s);
 const get = (p) => fetch(p).then((r) => r.json());
@@ -318,8 +319,16 @@ async function pollEvents() {
   } catch { /* server restarting */ }
   setTimeout(pollEvents, 400);
 }
+// Optional overlay (proposed hook): ?overlay=<url of an ES module> whose default export gets
+// { THREE, scene, S, cell, onState(fn) } and may draw into the scene. Nothing changes without the parameter.
+const dressing = cell({ THREE, root: scene, arms });
+const overlayHooks = [(st) => dressing.onSim(st)];
+const overlayUrl = new URLSearchParams(location.search).get("overlay");
+if (overlayUrl) import(overlayUrl).then((m) => m.default({ THREE, scene, S, cell: dressing, onState: (fn) => overlayHooks.push(fn) }))
+  .catch((e) => console.warn("overlay failed to load:", e));
 async function pollState() {
-  try { show(await get("/api/state")); } catch { /* server restarting */ }
+  try { const st = await get("/api/state"); show(st); for (const fn of overlayHooks) { try { fn(st); } catch (e) { console.warn(e); } } }
+  catch { /* server restarting */ }
   setTimeout(pollState, 33);
 }
 $("#reset").addEventListener("click", () => post("/api/reset"));

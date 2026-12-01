@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
 
+from . import scenes
 from .api import Api
 from .reality import Reality
 from .sim import Sim
@@ -92,11 +93,15 @@ def main():
     ap.add_argument("--fast", action="store_true", help="run as fast as the machine allows instead of in real time")
     ap.add_argument("--seed", type=int, default=1, help="which draw of the real-world errors this cell has (see twoarm/reality.py)")
     ap.add_argument("--ideal", action="store_true", help="no real-world errors: the controllers' model is the world")
+    ap.add_argument("--scene", default="default", choices=list(scenes.SCENES),
+                    help="(extension) default | s3_sort (belt, bins, camera) | s4_process (tray, dispensing)")
     a = ap.parse_args()
+    scenes.use(a.scene)
     reality = Reality.ideal() if a.ideal else Reality.sample(a.seed)
     httpd, sim, _, url = serve(a.host, a.port, realtime=not a.fast, reality=reality)
     print(f"two-arm-sim   viewer {url}/   API {url}/api   (Ctrl-C to stop)   " +
-          ("IDEAL world" if a.ideal else f"real-world errors, seed {a.seed} (GET /api/reality)"), flush=True)
+          ("IDEAL world" if a.ideal else f"real-world errors, seed {a.seed} (GET /api/reality)") +
+          (f"   scene {a.scene}" if a.scene != "default" else ""), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

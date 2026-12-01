@@ -31,6 +31,8 @@ import numpy as np
 
 from . import dynamics as D
 from . import robot as R
+from .devices import Devices
+from .tools import TOOLS, Tooling, can
 from .reality import Reality
 from . import scene as S
 
@@ -155,6 +157,15 @@ class Arm:
         self.load_kg = 0.0
         self.next_id = 1
         self.done_id = 0
+        # extension (dhawan/testing): valves, suction cup, vacuum
+        self.pending = []                         # (t when the valve acts, kind, args): pneumatic valve lag
+        self.cup_out = False                      # cup slide commanded out (after its valve)
+        self.vac_on = False                       # vacuum ejector on (after its valve)
+        self.vac_p = 0.0                          # line pressure, bar gauge (negative = vacuum)
+        self.vac_meas = 0.0                       # what the pressure transducer reads
+        self.leak = 0.0                           # injected leak, fraction of vacuum lost
+        self.cup_parts = set()                    # parts the cup face is touching
+        self.sucked = None                        # the part the sealed cup holds (its weld is on)
 
     def tcp_world(self, q=None):
         return self.T_wb @ R.fk(self.q if q is None else q, S.GRIPPER["tcp_z"])
@@ -179,8 +190,9 @@ class Arm:
 
     @property
     def gripper_busy(self):
-        """Jaws still travelling (jaws stopped on a part are not)."""
-        return abs(self.grip_ctrl - self.grip_cmd) > 1e-9 or abs(self.grip_vel) > 0.002
+        """Jaws still travelling (jaws stopped on a part are not), or a jaw command still in its valve."""
+        return (abs(self.grip_ctrl - self.grip_cmd) > 1e-9 or abs(self.grip_vel) > 0.002
+                or any(k == "grip" for _, k, _ in self.pending))
 
     @property
     def status(self):
@@ -240,7 +252,7 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
 
 
 # ------------------------------------------------------------------ the cell
-class Sim:
+class Sim(Devices, Tooling):
     def __init__(self, realtime: bool = True, reality: Reality | None = None):
         import mujoco
         self.mj = mujoco
@@ -282,6 +294,16 @@ class Sim:
         self.ft_site = {p: m.site(f"{p}:ft").id for p in S.ARMS}
         self.ft_adr = {p: (m.sensor_adr[m.sensor(f"{p}:force").id], m.sensor_adr[m.sensor(f"{p}:torque").id]) for p in S.ARMS}
         self.part_body = {k: m.body(f"part:{k}").id for k in S.PARTS}
+        self.CQ = {p: m.jnt_qposadr[m.joint(f"{p}:cup").id] for p in S.ARMS}
+        self.CA = {p: m.actuator(f"{p}:cup").id for p in S.ARMS}
+        self.WELD = {(p, k): m.equality(f"{p}:vac:{k}").id for p in S.ARMS for k in S.PARTS}
+        self.cup_geom = {m.geom(f"{p}:cup").id: p for p in S.ARMS}
+        self.cup_gid = {p: m.geom(f"{p}:cup").id for p in S.ARMS}
+        self.cup_con = {p: (int(m.geom_contype[g]), int(m.geom_conaffinity[g])) for p, g in self.cup_gid.items()}
+        self.part_geom = {g: m.geom(g).name[5:].split(":")[0] for g in range(m.ngeom) if m.geom(g).name.startswith("part:")}
+        self.rng = np.random.default_rng(None if reality.seed is None else reality.seed + 7919)
+        self._devices_build()
+        self._tooling_build()
         self.part_q = {k: m.jnt_qposadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.part_v = {k: m.jnt_dofadr[m.joint(f"part:{k}").id] for k in S.PARTS}
         self.limit = m.actuator_ctrlrange[self.A, 1].copy()
@@ -298,7 +320,7 @@ class Sim:
             elif n.startswith("fix:"):
                 self.owner.append(("fix", n[4:], 0))
             elif n.startswith("part:"):
-                self.owner.append(("part", n[5:], 0))
+                self.owner.append(("part", n[5:].split(":")[0], 0))      # extra boxes of a part count as the part
             else:
                 p, link = n.split(":")
                 self.owner.append(("arm", p, R.LINKS.index(link)) if link in R.LINKS else
@@ -321,6 +343,10 @@ class Sim:
                 d.ctrl[self.FA[p]] = a.grip / 2
                 m.actuator_forcerange[self.FA[p]] = [-self.dyn["gripper"]["grip_force"], self.dyn["gripper"]["grip_force"]]
                 self.mc.body_mass[self.pay[p]] = 1e-6
+                d.ctrl[self.CA[p]] = 0.0
+            d.eq_active[list(self.WELD.values())] = 0
+            for p, g in self.cup_gid.items():
+                m.geom_contype[g], m.geom_conaffinity[g] = self.cup_con[p]
             mj.mj_forward(m, d)
             self.q_des = np.tile(R.HOME, 2)
             self.v_des = np.zeros(12)
@@ -336,6 +362,10 @@ class Sim:
                           for k, v in S.PARTS.items()}
             self.events = collections.deque(maxlen=200)
             self.event_n = 0
+            self.io_hist = collections.deque(maxlen=400)      # (t, {sensor: present}) for the sensor delay
+            self.io_forced = {}                               # injected: sensor -> stuck value
+            self._devices_reset()
+            self._tooling_reset()
             self.arm_distance = None
             self.touching = []
             self._read()
@@ -343,6 +373,7 @@ class Sim:
                 self.step()
             self.t, self.tick = 0.0, 0
             self._scan()
+            self._presence()
             self.events.clear()
             self._log(None, "reset", {})
         return {"ok": True}
@@ -377,8 +408,9 @@ class Sim:
                     nxt = time.perf_counter()
 
     def _at_rest(self):
-        return (all(a.status != "moving" and not a.gripper_busy for a in self.arms.values())
-                and all(p["speed"] < 0.002 for p in self.parts.values()))
+        return (all(a.status != "moving" and not a.gripper_busy and not a.pending and self._pneu_settled(a)
+                    for a in self.arms.values())
+                and all(p["speed"] < 0.002 for p in self.parts.values()) and not self._devices_busy())
 
     def _log(self, arm, event, detail):
         self.event_n += 1
@@ -389,6 +421,10 @@ class Sim:
         mj, m, d, mc, dc = self.mj, self.m, self.d, self.mc, self.dc
         q0 = self.q_des.copy()
         q1 = q0.copy()
+        self._valves()
+        self._devices_pre()
+        for p, a in self.arms.items():
+            d.ctrl[self.CA[p]] = S.CUP["travel"] if a.cup_out else 0.0
         for a in self.arms.values():                               # the next command row of each arm
             if len(a.buf) and not a.fault:
                 q1[a.sl] = a.buf[0]
@@ -420,6 +456,9 @@ class Sim:
         self.t += DT
         self.tick += 1
         self._read()
+        self._vacuum()
+        self._devices_post()
+        self._tooling_step(DT)
         for a in self.arms.values():
             if a.fault:
                 continue
@@ -438,6 +477,229 @@ class Sim:
                 self._log(a.name, "move_done", {"id": a.done_id})
         if self.tick % SCAN_EVERY == 0:
             self._scan()
+            self._presence()
+
+    # ---------------------------------------------------------- extension: valves, vacuum, presence sensors
+    def _valve(self, a: Arm, kind, args):
+        """Queue a pneumatic command behind this arm's valve lag (+-10 %); no lag acts at once (ideal world)."""
+        lag = self.reality.valve_s.get(a.name, 0.0)
+        if lag > 0:
+            lag *= 1 + 0.1 * float(self.rng.uniform(-1, 1))
+        a.pending.append((self.t + lag, kind, args))
+        if lag <= 0:
+            self._valves()
+        return lag
+
+    def _valves(self):
+        for p, a in self.arms.items():
+            due = [x for x in a.pending if x[0] <= self.t + 1e-9]
+            if not due:
+                continue
+            a.pending = [x for x in a.pending if x[0] > self.t + 1e-9]
+            for _, kind, args in due:
+                if kind == "grip":
+                    width, f = args
+                    self.m.actuator_forcerange[self.FA[p]] = [-f, f]
+                    a.grip_cmd = width
+                    if not TOOLS[self.fitted.get(p) or "jaws"]["proportional"]:
+                        a.grip_ctrl = a.grip                     # a cylinder moves from where the jaws are
+                elif kind == "cup":
+                    a.cup_out = args
+                elif kind == "vac":
+                    a.vac_on = args
+                elif kind == "disp":
+                    self.disp[p]["on"] = args
+                elif kind == "tool":
+                    self._tool_apply(p, *args)
+
+    def _vacuum(self):
+        """Line pressure: evacuates toward full vacuum on a sealed cup (less any leak), stays near ambient when the cup
+        is open to air, and blows off when the ejector is switched off. Read by a transducer (with noise).
+        A cup on a part with enough vacuum holds it rigidly (weld); it lets go when the pull or the peel moment passes
+        what it can hold at the present pressure, or when the vacuum is gone."""
+        mj, m, d = self.mj, self.m, self.d
+        touching = {p: set() for p in self.arms}
+        supported = set()                                         # parts resting on or pressed against something
+        for i in range(d.ncon):
+            c = d.contact[i]
+            for g, o in ((c.geom1, c.geom2), (c.geom2, c.geom1)):
+                if g in self.cup_geom and o in self.part_geom and c.dist < 0.001:
+                    touching[self.cup_geom[g]].add(self.part_geom[o])
+                elif g in self.part_geom and o not in self.cup_geom and c.dist < 0.0005:
+                    supported.add(self.part_geom[g])
+        cfg = S.CUP
+        for p, a in self.arms.items():
+            a.cup_parts = touching[p] | ({a.sucked} if a.sucked else set())
+            target, tau = self._vac_target(a)
+            a.vac_p += (target - a.vac_p) * min(1.0, DT / tau)
+            frac = float(np.clip(a.vac_p / cfg["vacuum_bar"], 0.0, 1.0))
+            if a.sucked is None and a.vac_on and touching[p] and frac > 0.6:
+                k = sorted(touching[p])[0]
+                self._weld_on(p, k)
+                a.sucked = k
+            elif a.sucked is not None:
+                f, shear, mom = self._weld_force(p, a.sucked)
+                if a.sucked in supported:                          # it rests on something: the seal is not loaded
+                    f = shear = mom = 0.0
+                cap = cfg["max_force"] * frac
+                why = None if frac > 0.15 else "vacuum gone"
+                if why is None and f > cap:
+                    why = f"pulled off: {f:.0f} N > {cap:.0f} N"
+                elif why is None and shear > cap:                  # rubber lip, friction about 1
+                    why = f"slid off: {shear:.0f} N > {cap:.0f} N"
+                elif why is None and mom > cap * cfg["peel_arm"]:
+                    why = f"peeled: {mom:.1f} N.m > {cap * cfg['peel_arm']:.1f} N.m"
+                if why:
+                    d.eq_active[self.WELD[(p, a.sucked)]] = 0
+                    if can(self.fitted.get(p), "cup") or can(self.fitted.get(p), "nozzle"):   # slide contact back, if fitted
+                        m.geom_contype[self.cup_gid[p]], m.geom_conaffinity[self.cup_gid[p]] = self.cup_con[p]
+                    self._log(p, "suction_lost", {"part": a.sucked, "why": why})     # truth, like grasp/release
+                    a.sucked = None
+                    a.cup_parts = touching[p]
+            a.vac_meas = a.vac_p + (0.01 * self.reality.noise * float(self.rng.normal()) if self.reality.noise else 0.0)
+
+    def _weld_on(self, p, k):
+        """Hold part k where it is now relative to arm p's cup."""
+        m, d = self.m, self.d
+        e = self.WELD[(p, k)]
+        b1, b2 = m.body(f"{p}:cup").id, self.part_body[k]
+        R1, R2 = d.xmat[b1].reshape(3, 3), d.xmat[b2].reshape(3, 3)
+        m.eq_data[e, 0:3] = 0.0                                   # anchor at body2's origin
+        m.eq_data[e, 3:6] = R1.T @ (d.xpos[b2] - d.xpos[b1])      # body2's position in body1's frame
+        m.eq_data[e, 6:10] = R.R_to_quat(R1.T @ R2)               # and its orientation
+        m.eq_data[e, 10] = 1.0
+        d.eq_active[e] = 1
+        g = self.cup_gid[p]                                       # the seal carries everything now: no separate contact
+        m.geom_contype[g] = m.geom_conaffinity[g] = 0
+
+    def _weld_force(self, p, k):
+        """(tension N, shear N, moment about the cup face N.m) that the seal carries now. Pressing the cup onto the
+        part is compression: it does not count against the seal."""
+        m, d, e = self.m, self.d, self.WELD[(p, k)]
+        rows = np.where((d.efc_type == self.mj.mjtConstraint.mjCNSTR_EQUALITY) & (d.efc_id == e))[0]
+        if len(rows) < 6:
+            return 0.0, 0.0, 0.0
+        f = d.efc_force[rows]
+        F, Mo = f[:3], f[3:6]
+        cup = m.body(f"{p}:cup").id
+        axis = d.xmat[cup].reshape(3, 3)[:, 2]                    # out of the cup, toward the part
+        face = d.xpos[cup] + axis * S.CUP["half"]
+        r = d.xpos[self.part_body[k]] - face                      # the weld acts at the part's origin
+        tension = float(F @ axis)
+        shear = float(np.linalg.norm(F - tension * axis))
+        moment = float(np.linalg.norm(Mo + np.cross(r, F)))
+        return max(0.0, tension), shear, moment
+
+    @staticmethod
+    def _vac_target(a: Arm):
+        cfg = S.CUP
+        if a.vac_on:
+            return cfg["vacuum_bar"] * ((1.0 - a.leak) if a.cup_parts else 0.06), cfg["tau_evac"]
+        return 0.0, cfg["tau_release"]
+
+    def _pneu_settled(self, a: Arm):
+        """Cup slide at rest at its command and the pressure at its target: fast mode may then skip idle time."""
+        cup = float(self.d.qpos[self.CQ[a.name]])
+        want = S.CUP["travel"] if a.cup_out else 0.0
+        moving = abs(float(self.d.qvel[self.m.jnt_dofadr[self.m.joint(f"{a.name}:cup").id]])) > 0.002
+        blocked = a.cup_out and a.cup_parts                     # pressed back by a part: that is its rest
+        return abs(self._vac_target(a)[0] - a.vac_p) < 0.002 and not moving and (blocked or abs(cup - want) < 0.003)
+
+    def _presence(self):
+        """Presence sensors (S.SENSORS): on a fixture's top (a part's underside within PRESENCE_BAND of it, over its
+        top face), or a region (a part's centre inside it). History kept for the sensor's delay."""
+        val = {}
+        for name, spec in S.SENSORS.items():
+            on = False
+            if "region" in spec:
+                x0, x1, y0, y1, z0, z1 = spec["region"]
+                on = any(x0 <= p["T"][0, 3] <= x1 and y0 <= p["T"][1, 3] <= y1 and z0 <= p["T"][2, 3] <= z1
+                         for p in self.parts.values())
+            else:
+                cx, cy, sx, sy, h, _ = S.FIXTURES[spec["top"]]
+                x0, x1, y0, y1 = cx - sx / 2 + 0.005, cx + sx / 2 - 0.005, cy - sy / 2 + 0.005, cy + sy / 2 - 0.005
+                for k, pt in self.parts.items():
+                    T, half = pt["T"], pt["size"] / 2
+                    corners = np.array([[sx_ * half[0], sy_ * half[1], sz_ * half[2]] for sx_ in (-1, 1) for sy_ in (-1, 1)
+                                        for sz_ in (-1, 1)]) @ T[:3, :3].T + T[:3, 3]
+                    bottom = corners[:, 2].min()
+                    if not (S.PRESENCE_BAND[0] <= bottom - h <= S.PRESENCE_BAND[1]):
+                        continue
+                    if corners[:, 0].max() > x0 and corners[:, 0].min() < x1 and corners[:, 1].max() > y0 and corners[:, 1].min() < y1:
+                        on = True
+                        break
+            val[name] = on
+        self.io_hist.append((self.t, val))
+
+    def presence(self):
+        """What the presence sensors report now: the reading io_s ago, with any injected stuck sensor."""
+        val = None
+        for t, v in reversed(self.io_hist):
+            if t <= self.t - self.reality.io_s + 1e-9:
+                val = v
+                break
+        val = dict(val or {k: False for k in S.SENSORS})
+        val.update(self.io_forced)
+        return val
+
+    def vacuum(self, arm, action):
+        """The suction cup: "extend" / "retract" the slide, vacuum "on" / "off". Each goes through the arm's valve."""
+        with self.lock:
+            a = self._arm(arm)
+            if action not in ("extend", "retract", "on", "off"):
+                raise SimError(400, "bad_vacuum", 'action must be "extend", "retract", "on" or "off"')
+            if action in ("on", "off"):
+                self._require(arm, "cup")
+            elif not (can(self.fitted.get(arm), "cup") or can(self.fitted.get(arm), "nozzle")):
+                raise SimError(409, "no_slide", f"arm {arm} has no slide tool fitted (tool: {self.fitted.get(arm) or 'none'})")
+            kind, val = ("cup", action == "extend") if action in ("extend", "retract") else ("vac", action == "on")
+            lag = self._valve(a, kind, val)
+            self._log(arm, "vacuum", {"action": action})
+            dur = lag + (0.25 if kind == "cup" else 4 * (S.CUP["tau_evac"] if val else S.CUP["tau_release"]))
+            return {"ok": True, "action": action, "duration": round(dur, 3)}
+
+    def io(self):
+        with self.lock:
+            out = {}
+            for p, a in self.arms.items():
+                cup = float(self.d.qpos[self.CQ[p]])
+                out[p] = {"cup_extended": cup > 0.9 * S.CUP["travel"], "cup_retracted": cup < 0.005,
+                          "cup_travel_m": round(cup, 4), "vacuum_on": a.vac_on, "pressure_bar": round(a.vac_meas, 3),
+                          "valve_pending": len(a.pending)}
+            return self._tooling_io(self._devices_io({
+                "ok": True, "t": round(self.t, 3), "presence": self.presence(), "vacuum": out,
+                "injected": {"presence_stuck": dict(self.io_forced),
+                             "vacuum_leak": {p: a.leak for p, a in self.arms.items() if a.leak}},
+                "tooling": {"cup": S.CUP, "cup_face_beyond_tcp_m": round(S.CUP_FACE_BEYOND_TCP, 4)}}))
+
+    def inject(self, kind, **kw):
+        """Test hooks: faults that happen in the physics, not in a client."""
+        with self.lock:
+            if kind == "vacuum_leak":
+                a = self._arm(kw.get("arm", "a"))
+                a.leak = float(np.clip(kw.get("fraction", 0.6), 0.0, 1.0))
+            elif kind == "presence_stuck":
+                name = kw.get("sensor")
+                if name not in S.SENSORS:
+                    raise SimError(404, "no_such_sensor", f"sensors are {list(S.SENSORS)}")
+                self.io_forced[name] = bool(kw.get("value", False))
+            elif kind == "dispense_pressure_drop":
+                if not S.PROCESS:
+                    raise SimError(404, "no_process", f"scene {S.SCENE} has no dispensing process")
+                self.disp[self._arm(kw.get("arm", S.PROCESS["arm"])).name]["supply"] = float(kw.get("to_bar", 1.2))
+            elif kind == "fit_tool":
+                self.fit_tool(self._arm(kw.get("arm", "a")).name, kw.get("tool"))
+            elif kind == "clear":
+                self.io_forced.clear()
+                for p, a in self.arms.items():
+                    a.leak = 0.0
+                    if S.PROCESS:
+                        self.disp[p]["supply"] = S.PROCESS["supply_bar"]
+            else:
+                raise SimError(400, "bad_inject", 'kind: "vacuum_leak" {arm, fraction}, "presence_stuck" {sensor, value}, '
+                                                  '"dispense_pressure_drop" {arm, to_bar}, "clear"')
+            self._log(None, "inject", {"kind": kind, **{k: v for k, v in kw.items() if k in ("arm", "fraction", "sensor", "value", "to_bar", "tool")}})
+            return {"ok": True, "kind": kind}
 
     def _jaws(self, a: Arm):
         """The jaw drive travels at its own speed toward the commanded opening; the force it may use is the grip force."""
@@ -453,12 +715,17 @@ class Sim:
             a.qd = d.qvel[self.V[a.sl]].copy()
             a.torque = d.ctrl[self.A[a.sl]].copy()
             a.grip = float(d.qpos[self.FQ[p]].sum())
+            nz = self.reality.noise
+            if nz:
+                a.grip += 1e-4 * nz * float(self.rng.normal())
             a.grip_vel = float(d.qvel[self.FV[p]].sum())
             Rs = d.site_xmat[self.ft_site[p]].reshape(3, 3)
             fa, ta = self.ft_adr[p]
             k = DT / 0.05
-            a.wrist_f += (-Rs @ d.sensordata[fa:fa + 3] - a.wrist_f) * k         # what the tool pulls on the wrist with
-            a.wrist_t += (-Rs @ d.sensordata[ta:ta + 3] - a.wrist_t) * k
+            nf = self.rng.normal(size=3) * 5.0 * nz if nz else 0.0                # raw noise; ~1 N after the filter
+            nt = self.rng.normal(size=3) * 0.25 * nz if nz else 0.0
+            a.wrist_f += (-Rs @ d.sensordata[fa:fa + 3] + nf - a.wrist_f) * k         # what the tool pulls on the wrist with
+            a.wrist_t += (-Rs @ d.sensordata[ta:ta + 3] + nt - a.wrist_t) * k
             a.load_kg = max(0.0, -a.wrist_f[2] / G - S.GRIPPER["mass"])
         for k, p in self.parts.items():
             b = self.part_body[k]
@@ -498,7 +765,9 @@ class Sim:
             now = None
             for k, (fl, fr) in squeeze[p].items():
                 if fl >= GRIP_ON_N and fr >= GRIP_ON_N:
-                    now, a.grip_n = k, (fl + fr) / 2
+                    now, a.grip_n = k, (fl + fr) / 2 * (1 + 0.01 * self.reality.noise * float(self.rng.normal()))
+            if now is None and a.sucked:
+                now = a.sucked                                          # held by suction
             if now != a.holding:
                 if a.holding:
                     self._log(p, "release", {"part": a.holding})
@@ -716,21 +985,27 @@ class Sim:
         squeeze with (default the gripper's full force). Takes effect now."""
         with self.lock:
             a = self._arm(arm)
+            self._require(arm, "jaws")
             if action == "open":
                 width = 0.10
             elif action == "close":
                 width = 0.0
             if width is None:
                 raise SimError(400, "bad_gripper", 'give "width" in metres, or "action": "open" | "close"')
+            tool = self.fitted.get(arm)
+            if not TOOLS[tool]["proportional"] and width not in (0.0, 0.10):
+                raise SimError(409, "no_proportional", f"arm {arm}'s {tool} jaws only open or close (no width control)")
+            if action in ("open", "close"):                         # keep the I/O image in step with the command
+                self.ro[arm]["RO[1]"], self.ro[arm]["RO[2]"] = action == "close", action == "open"
             full = self.dyn["gripper"]["grip_force"]
             if force is not None:
                 a.grip_force = float(np.clip(force, 1.0, full))
             f = a.grip_force or full
-            self.m.actuator_forcerange[self.FA[arm]] = [-f, f]
-            a.grip_cmd = float(np.clip(width, 0.0, S.GRIPPER["stroke"]))
-            self._log(arm, "gripper", {"target": a.grip_cmd, "force_n": f})
-            return {"ok": True, "target": a.grip_cmd, "force_n": f,
-                    "duration": round(abs(a.grip_ctrl - a.grip_cmd) / S.GRIPPER["jaw_speed"], 3)}
+            target = float(np.clip(width, 0.0, S.GRIPPER["stroke"]))
+            lag = self._valve(a, "grip", (target, f))               # pneumatic valve lag (0 in an ideal world)
+            self._log(arm, "gripper", {"target": target, "force_n": f})
+            return {"ok": True, "target": target, "force_n": f,
+                    "duration": round(lag + abs(a.grip_ctrl - target) / S.GRIPPER["jaw_speed"], 3)}
 
     def set_payload(self, arm, mass):
         """Tell the arm's controller what it carries (kg at the tcp), as a FANUC PAYLOAD instruction does. Its
@@ -840,10 +1115,13 @@ class Sim:
             with self.lock:
                 sel = [self._arm(n) for n in names]
                 fault = [a.name for a in sel if a.fault]
-                busy = [a.name for a in sel if a.status == "moving" or a.gripper_busy]
-                loose = [p["name"] for p in self.parts.values() if p["speed"] >= 0.002 and not p["held"]]
+                busy = [a.name for a in sel if a.status == "moving" or a.gripper_busy or a.pending or not self._pneu_settled(a)]
+                loose = [p["name"] for p in self.parts.values() if p["speed"] >= 0.002 and not p["held"]
+                         and p["name"] not in self.on_belt]                      # riding a running belt is not loose
                 if fault:
                     raise SimError(409, "fault", f"arm(s) {fault} faulted", faults={n: self.arms[n].fault for n in fault})
+                if self._devices_busy(for_wait=True):
+                    busy.append("process")
                 if not busy and not loose:
                     return {"ok": True, "t": round(self.t, 3)}
             if time.time() > end:

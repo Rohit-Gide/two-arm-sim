@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cell Supervisor</title>
+<style>
+  :root {
+    --bg: #12161b; --panel: #181e25; --line: #29313b; --text: #dfe5ec; --dim: #8a94a3; --faint: #5b6573;
+    --ok: #3ecf8e; --warn: #f5b942; --bad: #ff5a5a; --a: #4cc2ff; --b: #ff9d4c; --ab: #c08cff; --run: #6aa8ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #app { display: grid; grid-template-columns: minmax(0, 1fr) 620px; height: 100vh; }
+  #sim { border: 0; width: 100%; height: 100%; background: #161b21; }
+  #side { overflow-y: auto; border-left: 1px solid var(--line); padding: 10px 12px 40px; }
+  header { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+  h1 { font-size: 15px; margin: 0 6px 0 0; letter-spacing: .02em; }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 6px; font-weight: 600; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; margin-bottom: 9px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  button, select { background: #222a33; color: var(--text); border: 1px solid #36404c; border-radius: 6px; padding: 4px 9px;
+    font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover { border-color: #56637a; }
+  button.primary { border-color: #2f7d5a; background: #1c3a2d; }
+  button.danger { border-color: #7d2f2f; background: #3a1c1c; }
+  .badge { padding: 3px 9px; border-radius: 99px; font-weight: 700; font-size: 12px; border: 1px solid currentColor; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 99px; font-size: 11px; border: 1px solid var(--line); color: var(--faint); margin: 1px 2px 1px 0; }
+  .pill.on { color: #0e1217; font-weight: 700; border-color: transparent; }
+  .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  .tile { background: #141920; border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; }
+  .tile b { display: block; font-size: 17px; font-variant-numeric: tabular-nums; }
+  .tile span { color: var(--dim); font-size: 10.5px; }
+  .log { max-height: 190px; overflow-y: auto; font-size: 11.5px; }
+  .log div { padding: 1px 0; border-bottom: 1px solid #1f262e; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); } .dim { color: var(--dim); }
+  svg text { font-family: ui-monospace, Menlo, monospace; }
+  #net { width: 100%; height: auto; display: block; }
+  .hint { color: var(--faint); font-size: 11px; margin-top: 4px; }
+  @media (max-width: 1100px) { #app { grid-template-columns: 1fr; grid-template-rows: 55vh auto; height: auto; } #sim { height: 55vh; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <iframe id="sim" title="two-arm-sim viewer"></iframe>
+  <div id="side">
+    <header>
+      <h1>Cell Supervisor</h1>
+      <span id="mode" class="badge">…</span>
+      <select id="recipe"></select>
+      <button id="reset">Reset cell</button>
+      <button id="suspend" class="danger">Suspend</button>
+      <button id="resume" class="primary">Resume</button>
+    </header>
+    <div class="card"><h2 id="title">Petri net</h2><svg id="net" viewBox="0 0 700 335"></svg>
+      <div class="hint">Places hold tokens (parts by name, coloured verified · stale · unverified). Transitions: <span class="ok">enabled</span> ·
+        <span style="color:var(--run)">running</span> · <span class="dim">blocked</span>. Dashed: zone lock granted at start.</div></div>
+    <div class="card"><h2>Job · a goal over the net <span class="dim" id="goalstate"></span></h2>
+      <div class="row"><select id="job"></select><button id="setjob" class="primary">Set job</button>
+        <button id="cleargoal">Clear</button><button id="plan">Plan</button>
+        <button id="runjob" class="primary" title="the goal-directed policy: follow the planner from the cell as it is">Run job</button></div>
+      <div id="goal" class="mono" style="font-size:12px;margin-top:6px"></div>
+      <div id="plantxt" class="mono dim" style="font-size:11.5px;margin-top:4px"></div></div>
+    <div class="card"><h2>Arm FSMs</h2><div id="fsm"></div></div>
+    <div class="card"><h2>Cell ledger (every part, whatever the recipe)</h2><div id="world" class="mono" style="font-size:12px"></div></div>
+    <div class="card"><h2>Scenarios <span class="dim" id="demostate"></span></h2>
+      <div class="row" id="demos"></div>
+      <div class="log mono" id="demolog" style="max-height:150px;margin-top:6px"></div></div>
+    <div class="card"><h2>Faults &amp; operator</h2>
+      <div class="row">
+        <button data-inject='{"kind":"bypass_move","arm":"a"}'>Bypass: drive A directly</button>
+        <button data-inject='{"kind":"event_gap","k":3}'>Lose 3 events</button>
+        <button data-inject='{"kind":"vio_stuck","station":"stand_2","value":false}'>Stand sensor stuck OFF</button>
+        <button data-inject='{"kind":"vacuum_leak","arm":"a","fraction":0.85}'>Vacuum leak on A</button>
+        <button data-inject='{"kind":"vio_dropout","p":0.5}'>Flicker sensors</button>
+        <button data-inject='{"kind":"vio_clear"}'>Clear sensor faults</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button data-recover="a">Recover A</button><button data-recover="b">Recover B</button><button data-recover="a,b">Recover A+B</button>
+        <button id="analysis">Check recipe offline</button><span id="anres" class="mono dim"></span>
+      </div></div>
+    <div class="card"><h2>Audit (ground truth vs ledger) &amp; metrics</h2><div class="tiles" id="tiles"></div>
+      <div id="desync" class="mono" style="margin-top:6px;font-size:11.5px"></div></div>
+    <div class="card"><h2>Shield decisions</h2><div class="log mono" id="props"></div></div>
+    <div class="card"><h2>Events</h2><div class="log mono" id="events"></div></div>
+    <div class="card"><h2>I/O &amp; sensors</h2><div id="io" class="mono" style="font-size:11.5px"></div></div>
+  </div>
+</div>
+<script>
+const $ = (s) => document.querySelector(s);
+const SIM = `${location.protocol}//${location.hostname}:8700`;
+$("#sim").src = `${SIM}/?overlay=${encodeURIComponent(location.origin + "/overlay.js")}`;
+const get = (p) => fetch(p).then((r) => r.json());
+const post = (p, b = {}) => fetch(p, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(b) }).then((r) => r.json());
+const OWN = { a: "var(--a)", b: "var(--b)", ab: "var(--ab)" };
+const STATUS = { verified: "var(--ok)", stale: "var(--warn)", unverified: "var(--bad)" };
+const FSM_STATES = ["IDLE", "WAIT_PERMIT", "EXECUTE_APPROACH", "EXECUTE_ACTION", "VERIFY", "EXECUTE_RETREAT", "PAUSED", "FAULT", "RECOVERY"];
+const FSM_COL = { IDLE: "#8a94a3", WAIT_PERMIT: "#f5b942", PAUSED: "#f5b942", FAULT: "#ff5a5a", RECOVERY: "#c08cff" };
+const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+
+// ---------------------------------------------------------------- Petri net
+function drawNet(st) {
+  const L = st.recipe.layout, svg = $("#net");
+  svg.setAttribute("viewBox", `-30 0 ${L.size[0] + 60} ${L.size[1]}`);
+  const P = L.places, T = L.transitions;
+  const out = [`<defs><marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+    <path d="M0,0 L10,5 L0,10 z" fill="#5b6573"/></marker></defs>`];
+  const edge = (a, b, dashed, col) => {
+    const dx = b[0] - a[0], dy = b[1] - a[1], d = Math.hypot(dx, dy) || 1;
+    const ra = T && Object.values(T).some((v) => v === a) ? 30 : 24, rb = T && Object.values(T).some((v) => v === b) ? 30 : 26;
+    const x1 = a[0] + dx / d * ra, y1 = a[1] + dy / d * ra, x2 = b[0] - dx / d * rb, y2 = b[1] - dy / d * rb;
+    out.push(`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col || "#3a4350"}" stroke-width="1.4" ${dashed ? 'stroke-dasharray="4 3"' : ""} marker-end="url(#ar)"/>`);
+  };
+  for (const t of st.transitions) {
+    const tp = T[t.name]; if (!tp) continue;
+    for (const p of t.inputs) if (P[p]) edge(P[p], tp);
+    for (const p of t.ok_out) if (P[p]) edge(tp, P[p]);
+    for (const p of t.grants) if (P[p]) edge(tp, P[p], true, "#6b5a2a");
+  }
+  for (const t of st.transitions) {
+    const tp = T[t.name]; if (!tp) continue;
+    const variants = st.transitions.filter((v) => v.name.startsWith(t.name + "~"));
+    const running = t.status === "running" || variants.some((v) => v.status === "running");
+    const enabled = t.status === "enabled" || variants.some((v) => v.status === "enabled");
+    const col = running ? "var(--run)" : enabled ? "var(--ok)" : "#4a5361";
+    const label = (L.labels && L.labels[t.name]) || t.name, h = L.compact ? 24 : 32;
+    const w = Math.max(L.compact ? 56 : 70, label.length * (L.compact ? 7.4 : 8) + 14);
+    out.push(`<g><rect x="${tp[0] - w / 2}" y="${tp[1] - h / 2}" width="${w}" height="${h}" rx="4" fill="${running ? "#1b2c46" : "#1a2027"}" stroke="${col}" stroke-width="${running || enabled ? 2.2 : 1}"/>
+      <text x="${tp[0]}" y="${tp[1] + 4.5}" fill="${col}" font-size="${L.compact ? 11.5 : 12.5}" font-weight="600" text-anchor="middle">${esc(label)}</text>
+      <title>${esc(t.name)}: ${running ? "running" : enabled ? "enabled" : "blocked, missing " + t.missing.join(", ")}</title></g>`);
+  }
+  for (const [p, xy] of Object.entries(P)) {
+    const toks = st.places[p] || [];
+    const zm = /^ZONE_\w+:(.+)$/.exec(p);
+    const ring = zm && zm[1] !== "free" ? OWN[zm[1]] : p.startsWith("FAULT") ? "var(--bad)" : p === "PART?unverified" ? "var(--bad)" : "#5b6573";
+    out.push(`<circle cx="${xy[0]}" cy="${xy[1]}" r="22" fill="${toks.length ? "#1e2630" : "#151a20"}" stroke="${toks.length ? ring : "#333c47"}" stroke-width="${toks.length ? 2 : 1}"/>`);
+    const parts = toks.filter((t) => t.kind === "part");
+    if (parts.length) {
+      parts.forEach((t, i) => out.push(`<text x="${xy[0]}" y="${xy[1] + 4 + i * 12}" text-anchor="middle" font-size="12.5" font-weight="700" fill="${STATUS[t.status] || "#ccc"}">${esc(t.part)}</text>`));
+    } else if (toks.length) {
+      out.push(`<circle cx="${xy[0]}" cy="${xy[1]}" r="6" fill="${ring === "#5b6573" ? "#c3cbd6" : ring}"/>`);
+      if (toks.length > 1) out.push(`<text x="${xy[0] + 12}" y="${xy[1] - 10}" font-size="10" fill="#c3cbd6">${toks.length}</text>`);
+    }
+    out.push(`<text x="${xy[0]}" y="${xy[1] + 38}" text-anchor="middle" font-size="11.5" fill="#9aa4b2">${esc(p)}</text>`);
+  }
+  svg.innerHTML = out.join("");
+}
+
+// ---------------------------------------------------------------- the rest of the panels
+function drawFsm(st) {
+  $("#fsm").innerHTML = Object.values(st.fsm).map((f) => {
+    const armCol = f.arm === "a" ? "var(--a)" : "var(--b)";
+    const chips = FSM_STATES.map((s) => s === f.state
+      ? `<span class="pill on" style="background:${FSM_COL[s] || armCol}">${s}</span>` : `<span class="pill">${s}</span>`).join("");
+    const last = (f.history || []).slice(-3).reverse().map((h) => `${h.t.toFixed(1)} ${h.from}→${h.to} <span class="dim">${esc(h.why || "")}</span>`).join("<br>");
+    return `<div style="margin-bottom:6px"><b style="color:${armCol}">Arm ${f.arm.toUpperCase()}</b>
+      <span class="dim">${f.skill ? esc(f.skill) + (f.run ? " · run " + f.run : "") : ""}</span><div>${chips}</div>
+      <div class="mono dim" style="font-size:11px">${last}</div></div>`;
+  }).join("");
+}
+
+function drawTiles(st) {
+  const m = st.metrics, a = st.audit;
+  const tiles = [
+    [a.desync_events, "ledger desyncs", a.desync_events ? "bad" : "ok"], [a.silent_desyncs, "silent desyncs", a.silent_desyncs ? "bad" : "ok"],
+    [a.detected_losses, "losses caught", ""], [a.false_rejects, "false rejects", a.false_rejects ? "warn" : ""],
+    [m.bypasses, "bypasses", m.bypasses ? "warn" : ""], [m.event_gaps, "event gaps", m.event_gaps ? "warn" : ""],
+    [m.invariant_violations, "invariant breaks", m.invariant_violations ? "bad" : "ok"], [m.fsm_illegal, "illegal FSM steps", m.fsm_illegal ? "bad" : "ok"],
+    [m.accepted, "proposals accepted", ""], [Object.values(m.rejected).reduce((s, v) => s + v, 0), "rejected", ""],
+    [m.runs_ok, "skills completed", ""], [Object.values(m.runs_failed).reduce((s, v) => s + v, 0), "skills failed", ""],
+    [m.decision_ms_p50 ?? "–", "shield ms p50", ""], [m.decision_ms_p99 ?? "–", "shield ms p99", ""],
+    [m.sim_http_ms_p50 ?? "–", "sim HTTP ms p50", ""], [m.recoveries, "recoveries", ""],
+  ];
+  $("#tiles").innerHTML = tiles.map(([v, l, c]) => `<div class="tile"><b class="${c}">${v}</b><span>${l}</span></div>`).join("");
+  const cur = Object.entries(a.current || {});
+  $("#desync").innerHTML = cur.length ? cur.map(([p, d]) => `<div class="bad">${esc(p)}: ledger ${esc(d.ledger)} · truth ${esc(d.truth)} · ${d.for_s}s</div>`).join("")
+    : `<span class="dim">ledger agrees with ground truth</span>`;
+}
+
+function drawLogs(st) {
+  $("#props").innerHTML = st.proposals.slice().reverse().map((p) => {
+    const pr = p.proposal || {}, who = pr.arms ? pr.arms.join("+") : pr.arm;
+    const what = `${(who || "?").toUpperCase()} ${pr.skill || ""} ${pr.station || (pr.params && pr.params.pos ? JSON.stringify(pr.params.pos) : "")}`;
+    const v = p.ok ? (p.queued ? `<span class="warn">QUEUED</span>` : `<span class="ok">ACCEPT ${esc(p.transition || "")}</span>`) : `<span class="bad">REJECT ${esc(p.reason)}</span>`;
+    return `<div title="${esc(JSON.stringify(p.detail || ""))}">${p.t.toFixed(1)} ${esc(what)} → ${v} <span class="dim">${p.decision_ms ?? ""} ms</span></div>`;
+  }).join("");
+  $("#events").innerHTML = st.events.slice().reverse().map((e) => {
+    const { t, event, ...rest } = e;
+    const c = /FAIL|BYPASS|GAP|INVARIANT|DESYNC|CUSTODY|SUSPENDED/.test(event) ? "bad" : /COMPLETE|RECOVERED|RESUMED/.test(event) ? "ok" : "";
+    return `<div class="${c}">${t.toFixed(2)} <b>${esc(event)}</b> <span class="dim">${esc(JSON.stringify(rest).slice(0, 180))}</span></div>`;
+  }).join("");
+  const io = st.vio, s = st.sensors || {};
+  $("#io").innerHTML = `<div>presence (${io.virtual ? "VIRTUAL, " + io.delay_s * 1000 + " ms delay" : "simulator sensors"}${io.dropout ? ", dropout " + io.dropout : ""}): ` +
+    Object.entries(io.read).map(([k, v]) => `<span class="${v ? "ok" : "dim"}">${k}:${v ? "ON" : "off"}${k in io.forced ? "(stuck)" : ""}</span>`).join("  ") + `</div>` +
+    Object.entries(s).map(([a, v]) => `<div>${a.toUpperCase()}: <b>${esc(v.tool || "?")}</b> · ${v.status} · jaws ${v.width_mm} mm · squeeze ${v.squeeze_n} N · wrist ${v.load_kg} kg${v.soft ? " · soft " + v.soft : ""}` +
+      (v.ri ? ` · <span class="mono">${Object.entries(v.ri).filter(([k, on]) => on).map(([k]) => k).join(" ") || "RI off"}</span>` : "") +
+      (v.vacuum ? ` · cup ${v.vacuum.cup_extended ? "out" : v.vacuum.cup_retracted ? "in" : "moving"} · vacuum ${v.vacuum.on ? "ON" : "off"} <span class="${v.vacuum.pressure_bar <= -0.4 ? "ok" : ""}">${v.vacuum.pressure_bar} bar</span>` : "") + `</div>`).join("") +
+    (io.sim_io && (Object.keys(io.sim_io.presence_stuck || {}).length || Object.keys(io.sim_io.vacuum_leak || {}).length) ? `<div class="warn">injected in the simulator: ${esc(JSON.stringify(io.sim_io))}</div>` : "");
+}
+
+let jobsScene = null;
+function drawGoal(st) {
+  if (jobsScene !== st.scene) {
+    jobsScene = st.scene;
+    $("#job").innerHTML = Object.entries(st.jobs || {}).map(([k, t]) => `<option value="${k}" title="${esc(t)}">${k}</option>`).join("");
+  }
+  const g = st.goal;
+  if (g && document.activeElement !== $("#job") && [...$("#job").options].some((o) => o.value === g.name)) $("#job").value = g.name;
+  $("#goalstate").innerHTML = g ? (g.done ? `· <span class="ok">${esc(g.name)} reached</span>` : `· ${esc(g.name)}`) : "· none";
+  if (!g) { $("#goal").innerHTML = `<span class="dim">no job: every legal proposal is accepted. Set one to add the job guards and the dead-end look-ahead.</span>`; return; }
+  const rows = Object.entries(g.parts || {}).map(([p, s]) => {
+    const via = s.via.length ? ` · via ${s.via.map((v, i) => i < s.via_done ? `<span class="ok">${esc(v)}</span>` : esc(v)).join(" → ")}` : "";
+    const pr = Object.entries(s.process || {}).map(([k, ok]) => ` · ${esc(k)} <span class="${ok ? "ok" : "warn"}">${ok ? "done" : "to do"}</span>`).join("");
+    return `<div><b class="${s.done ? "ok" : ""}">${esc(p)}</b> ${esc(s.place || "?")} → ${esc(s.to)}${via}${pr}${s.done ? ' <span class="ok">✓</span>' : ""}</div>`;
+  });
+  if (g.order && g.order.length) rows.push(`<div class="dim">order: ${g.order.map((o) => o.join(" before ")).join(", ")}</div>`);
+  if (g.rules) rows.push(`<div class="dim">rule: ${esc(JSON.stringify(g.rules.sort))}</div>`);
+  rows.push(`<div class="dim">${esc(g.title || "")} · parts outside the job: ${g.others}</div>`);
+  $("#goal").innerHTML = rows.join("");
+}
+async function showPlan() {
+  const p = await get("/sup/plan");
+  $("#plantxt").innerHTML = !p.ok ? esc(p.reason) : p.plan === null ? `<span class="bad">no plan: ${esc(JSON.stringify(p.blocked))}</span>`
+    : p.plan.length === 0 ? `<span class="ok">nothing left to do</span>`
+    : `plan (${p.plan.length} steps, ${p.search ? p.search.states + " states, " : ""}${p.ms ?? ""} ms): ` +
+      p.plan.map((s) => `${s.arms.join("+").toUpperCase()} ${s.skill}${s.station ? " " + s.station : ""}${s.part ? " " + s.part : ""}`).join(" → ");
+}
+
+async function refresh() {
+  try {
+    const st = await get("/sup/state");
+    const m = $("#mode");
+    m.textContent = st.mode + (st.suspend_reason ? " · " + st.suspend_reason.reason : "");
+    m.style.color = st.mode === "AUTO" ? "var(--ok)" : "var(--bad)";
+    $("#title").textContent = `Petri net · ${st.recipe.title}`;
+    if ($("#recipe").value !== st.recipe.name && document.activeElement !== $("#recipe")) $("#recipe").value = st.recipe.name;
+    drawNet(st); drawFsm(st); drawTiles(st); drawLogs(st); drawGoal(st);
+    const occ = Object.entries(st.vio.read);
+    $("#world").innerHTML = st.world.map((w) => `<div><b style="color:${STATUS[w.status] || "#ccc"}">${esc(w.part)}</b> · ${esc(w.place)} · ${w.unknown ? '<span class="bad">unknown object: identify it (operator)</span>' : esc(w.status)}</div>`).join("") +
+      (st.tools || []).map((t) => `<div><b style="color:var(--ab)">${esc(t.id)}</b> · ${esc(t.place)}${t.slot ? " · " + esc(t.slot) : ""}</div>`).join("") +
+      `<div class="dim">stations free in the ledger: ${occ.map(([s]) => (st.places["FREE@" + s] || []).length ? s : null).filter(Boolean).join(", ") || "none"}</div>`;
+  } catch (e) { $("#mode").textContent = "offline"; $("#mode").style.color = "var(--dim)"; }
+  setTimeout(refresh, 150);
+}
+async function refreshDemo() {
+  try {
+    const d = await get("/sup/demo");
+    $("#demostate").textContent = d.running ? `· running ${d.running}` : d.last ? `· last: ${d.last}` : "";
+    $("#demolog").innerHTML = d.log.slice().reverse().map((l) => `<div class="${/!!|REJECT/.test(l) ? "warn" : /: ok$/.test(l) ? "ok" : ""}">${esc(l)}</div>`).join("");
+    document.querySelectorAll("#demos button").forEach((b) => (b.disabled = !!d.running));
+  } catch {}
+  setTimeout(refreshDemo, 400);
+}
+
+(async function init() {
+  const r = await get("/sup/recipes");
+  $("#recipe").innerHTML = r.recipes.filter((n) => !r.scene_of || r.scene_of[n] === r.scene)
+    .map((n) => `<option value="${n}">${n}</option>`).join("");
+  $("#recipe").value = r.loaded;
+  const d = await get("/sup/demo");
+  $("#demos").innerHTML = Object.entries(d.scenarios).map(([k, doc]) =>
+    `<button class="${k.startsWith("f_") ? "" : "primary"}" data-demo="${k}" title="${esc(doc)}">${k}</button>`).join("");
+  document.querySelectorAll("[data-demo]").forEach((b) => b.onclick = () => post("/sup/demo", { name: b.dataset.demo }));
+  refresh(); refreshDemo();
+})();
+$("#reset").onclick = () => post("/sup/reset", { recipe: $("#recipe").value });
+$("#recipe").onchange = () => post("/sup/load", { recipe: $("#recipe").value });     // the cell stays as it is
+$("#suspend").onclick = () => post("/sup/suspend", { reason: "operator button" });
+$("#resume").onclick = () => post("/sup/resume");
+document.querySelectorAll("[data-inject]").forEach((b) => b.onclick = () => post("/sup/inject", JSON.parse(b.dataset.inject)));
+document.querySelectorAll("[data-recover]").forEach((b) => b.onclick = () => post("/sup/recover", { arms: b.dataset.recover.split(",") }));
+$("#analysis").onclick = async () => {
+  $("#anres").textContent = "checking…";
+  const a = await get("/sup/analysis?recipe=" + encodeURIComponent($("#recipe").value));
+  $("#anres").innerHTML = `${a.proved ? '<span class="ok">proved</span>' : '<span class="bad">NOT proved</span>'}${a.job ? " for job " + esc(a.job) : ""} · ${a.states} states · ${a.traps} traps · ${a.invariant_violations.length} invariant violations`;
+};
+$("#setjob").onclick = async () => { const r = await post("/sup/goal", { job: $("#job").value });
+  $("#plantxt").innerHTML = r.ok ? "" : `<span class="bad">${esc(r.reason)}: ${esc(JSON.stringify(r.detail))}</span>`; if (r.ok) showPlan(); };
+$("#cleargoal").onclick = () => { post("/sup/goal", { clear: true }); $("#plantxt").textContent = ""; };
+$("#plan").onclick = showPlan;
+$("#runjob").onclick = () => post("/sup/demo", { name: "policy" });
+</script>
+</body>
+</html>
