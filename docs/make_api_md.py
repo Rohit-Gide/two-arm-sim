@@ -50,7 +50,7 @@ with `python3 docs/make_api_md.py`.
 - Arms are `a` and `b`. Joints are 6 numbers: `joints` (rad), `joints_deg`, or `joints_fanuc_deg` (pendant convention, J3 coupled to J2).
 - A pose is `pos: [x, y, z]` plus one orientation: `quat_wxyz`, `wpr_deg` (FANUC W, P, R), `matrix` (3x3), or `tool_down: <yaw deg>`.
   In move commands the orientation may be left out: the tool keeps the orientation it has. `frame` is `"world"` (default) or `"base"`.
-- Moves return immediately (`id`, `duration`, `starts_in`) and queue behind the arm's current moves. `"wait": true` blocks until the arm is at rest and adds `"wait": {...}`.
+- Moves return immediately (`id`, `duration`, `starts_in`) and queue behind the arm's current moves. `"wait": true` blocks until the arm is at rest and adds `"wait": {...}`. Every command that takes `wait`, and `POST /api/wait`, takes `timeout` in seconds, 0 or more (default 120); a bad one is refused before anything starts.
 - A move's `duration` is the PLAN. What the arm actually does is physics: read it from `/api/state`.
 - `"check": false` on a move skips the planner's collision check. The arm will then really hit things.
 - Gripper, payload and soft-float commands are **not** queued: they act at once. Wait for the move first.
@@ -59,7 +59,7 @@ with `python3 docs/make_api_md.py`.
 
 | status | `error` | meaning |
 |---|---|---|
-| 400 | `bad_request`, `bad_joints`, `bad_json`, `bad_speed`, `bad_gripper`, `bad_type` | malformed request |
+| 400 | `bad_request`, `bad_joints`, `bad_json`, `bad_gripper`, `bad_type` | malformed request, or a commanded value that is not a finite number |
 | 404 | `no_such_arm`, `no_such_part`, `not_found` | |
 | 408 | `timeout` | `wait` ran out |
 | 409 | `collision` | the planned path overlaps something; `t` and `hits` say when and what |
@@ -68,6 +68,7 @@ with `python3 docs/make_api_md.py`.
 | 409 | `not_held` | `move_part` on a part no gripper is squeezing |
 | 409 | `fault` | returned by `wait` when an arm faulted; `faults` has the details |
 | 422 | `unreachable`, `joint_limit`, `singularity` | the arm cannot do it |
+| 422 | `out_of_range` | a speed, width, force, mass, stiffness or timeout outside its range; `message` names the field and the range |
 
 **Faults** -- raised by the arm's own protection from what it MEASURES; the arm stops where it is and ignores moves until `reset_fault`.
 
@@ -108,11 +109,11 @@ ex("POST", "/api/check", {"a": {"joints_deg": [0, 60, -20, 0, -90, 0]}, "b": {"j
    note="Would these joint angles overlap anything (geometry only)? An arm left out stays where it is. `hits` are `[what, what, depth m]`.")
 out.append("\n## One arm\n")
 ex("POST", "/api/arm/a/move_joint", {"joints_deg": [30, 10, -10, 0, -80, 0], "speed": 0.5, "wait": True},
-   note="Joint-interpolated move. `speed` is the fraction of the arm's joint speeds and accelerations, 0-1 (default 1).")
+   note="Joint-interpolated move. `speed` is the fraction of the arm's joint speeds and accelerations, above 0 and at most 1 (default 1; below 0.01 runs at 0.01).")
 ex("POST", "/api/arm/a/move_pose", {"pos": [-0.3, 0.2, 1.0], "tool_down": 0, "speed": 0.5, "wait": True},
-   note="Joint-interpolated move that ends with the tcp at a pose (the tool does **not** travel in a straight line). Uses the solution nearest the arm's joints, or the one named by `config` (e.g. `\"NUT\"`).")
+   note="Joint-interpolated move that ends with the tcp at a pose (the tool does **not** travel in a straight line). `speed` is the fraction of the arm's joint speeds and accelerations, above 0 and at most 1 (default 1; below 0.01 runs at 0.01). Uses the solution nearest the arm's joints, or the one named by `config` (e.g. `\"NUT\"`).")
 ex("POST", "/api/arm/a/move_line", {"pos": [-0.3, 0.2, 0.8], "speed": 0.25, "wait": True},
-   note="Straight-line move of the tcp. `speed` in m/s (default 0.5, at most 2.0). The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.")
+   note="Straight-line move of the tcp. `speed` in m/s, above 0 and at most 2.0 (default 0.5). The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.")
 ex("POST", "/api/arm/a/move_pose", {"pos": [3.0, 0, 1.0], "tool_down": 0}, note="A refused move, for example out of reach:")
 call("POST", "/api/arm/a/move_pose", {"pos": [0, 0, 1.2], "tool_down": 0, "speed": 0.2})
 ex("POST", "/api/arm/b/move_pose", {"pos": [0.0, 0.0, 1.2], "tool_down": 0}, note="...or into the other arm's path (arm A is on its way to the same point):")
@@ -122,9 +123,9 @@ call("POST", "/api/arm/a/gripper", {"action": "open"})
 call("POST", "/api/arm/a/move_pose", {"pos": [-1.10, 1.0, 0.95], "tool_down": 0, "wait": True})
 call("POST", "/api/arm/a/move_line", {"pos": [-1.10, 1.0, 0.775], "wait": True})
 ex("POST", "/api/arm/a/gripper", {"action": "close", "force": 500, "wait": True},
-   note="Send the jaws to an opening: `width` (m, 0-0.12), or `\"action\": \"open\"` (0.10) / `\"close\"` (0). `force` is the most each jaw may squeeze with, N (default and maximum 500). The jaws are geared together and stop where the part stops them; the part is then held by friction alone (jaw pads 0.9): too little force, too much weight or too hard a move and it slips. Here arm A closes on the 3.4 kg bar:")
+   note="Send the jaws to an opening: `width` (m, 0-0.12), or `\"action\": \"open\"` (0.10) / `\"close\"` (0). `force` is the most each jaw may squeeze with, N, 1-500 (default 500). The jaws are geared together and stop where the part stops them; the part is then held by friction alone (jaw pads 0.9): too little force, too much weight or too hard a move and it slips. Here arm A closes on the 3.4 kg bar:")
 ex("POST", "/api/arm/a/payload", {"mass": 3.4},
-   note="Tell the arm's controller what it carries, kg at the tcp (a FANUC `PAYLOAD` instruction). Its feedforward then supplies the torque for that weight. Undeclared, the feedback has to hold it: the arm sags more while moving and is nearer a `collision_detect` trip. Set it back to 0 after letting go.")
+   note="Tell the arm's controller what it carries, `mass` 0-100 kg at the tcp (a FANUC `PAYLOAD` instruction). Its feedforward then supplies the torque for that weight. Undeclared, the feedback has to hold it: the arm sags more while moving and is nearer a `collision_detect` trip. Set it back to 0 after letting go.")
 call("POST", "/api/arm/a/move_line", {"pos": [-1.10, 1.0, 1.0], "wait": True})
 ex("GET", "/api/state", note="Holding the bar 150 mm off its middle, the wrist measures its weight and the moment it hangs with:",
    keep=lambda r: {"arms": {"a": {k: r["arms"]["a"][k] for k in ("gripper", "wrist", "load_kg", "payload_declared_kg", "joint_torque", "motor_load", "warnings")}},
@@ -137,7 +138,7 @@ call("POST", "/api/reset", {})
 out.append("\n## Both arms together\n")
 ex("POST", "/api/together/move", {"a": {"type": "pose", "pos": [-0.45, 0.55, 0.95], "tool_down": 0},
                                   "b": {"type": "pose", "pos": [0.45, 0.55, 0.95], "tool_down": 0}, "speed": 0.5, "wait": True},
-   note="Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. Both arms must be at rest. One arm alone is allowed.")
+   note="Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s, above 0 and at most 2.0) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. The top-level `speed` is above 0 and at most 1 (default 1). Both arms must be at rest. One arm alone is allowed.")
 call("POST", "/api/together/move", {"a": {"type": "line", "pos": [-0.45, 0.55, 0.74]}, "b": {"type": "line", "pos": [0.45, 0.55, 0.74]}, "wait": True})
 call("POST", "/api/arm/a/gripper", {"action": "close"})
 call("POST", "/api/arm/b/gripper", {"action": "close"})
@@ -145,7 +146,7 @@ call("POST", "/api/wait", {})
 for p in "ab":
     call("POST", f"/api/arm/{p}/payload", {"mass": 10.35})
 ex("POST", "/api/together/move_part", {"part": "beam", "pos": [0.0, 0.55, 1.1], "speed": 0.2, "wait": True},
-   note="Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s (default 0.25). Here both arms have closed on the 20.7 kg billet, both still stiff:")
+   note="Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s, above 0 and at most 2.0 (default 0.25). Here both arms have closed on the 20.7 kg billet, both still stiff:")
 ex("GET", "/api/state", note="Both hold it. The wrist sensors show how the weight is shared and how hard the arms push on each other through the part (the horizontal force):",
    keep=lambda r: {"parts": {"beam": {k: v for k, v in r["parts"]["beam"].items() if k != "pose"}},
                    "arms": {p: {k: a[k] for k in ("load_kg", "wrist", "motor_load", "disturbance_torque", "soft_float")} for p, a in r["arms"].items()}})

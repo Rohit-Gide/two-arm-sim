@@ -107,8 +107,8 @@ Replace `{arm}` with `a` or `b`.
 
 | address | body | what it does |
 |---|---|---|
-| `POST /api/arm/{arm}/move_joint` | `joints` (rad) or `joints_deg`, `speed` 0-1 | joint move |
-| `POST /api/arm/{arm}/move_pose` | `pos`, orientation, `speed` 0-1 | joint move ending with the tool at a pose |
+| `POST /api/arm/{arm}/move_joint` | `joints` (rad) or `joints_deg`, `speed` above 0 to 1 | joint move |
+| `POST /api/arm/{arm}/move_pose` | `pos`, orientation, `speed` above 0 to 1 | joint move ending with the tool at a pose |
 | `POST /api/arm/{arm}/move_line` | `pos`, orientation, `speed` m/s | straight-line tool move |
 | `POST /api/arm/{arm}/gripper` | `action` `open`/`close` or `width` m, `force` N | jaws; parts are held by friction |
 | `POST /api/arm/{arm}/payload` | `mass` kg | tell the controller what the arm carries |
