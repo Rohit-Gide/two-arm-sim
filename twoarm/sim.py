@@ -61,6 +61,27 @@ class SimError(Exception):
         return {"ok": False, "error": self.code, "message": self.message, **self.detail}
 
 
+def _number(value, field: str, lo: float, hi: float, above_lo=False) -> float:
+    """A commanded number: refused, never clipped. 400 if it is not a finite number, 422 if it is outside the range."""
+    allowed = f"above {lo:g} and at most {hi:g}" if above_lo else f"from {lo:g} to {hi:g}"
+    if hi == math.inf:
+        allowed = f"{lo:g} or more"
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        x = math.nan
+    if not math.isfinite(x):
+        raise SimError(400, "bad_request", f'"{field}" must be a finite number {allowed}')
+    if not (lo <= x <= hi) or (above_lo and x == lo):
+        raise SimError(422, "out_of_range", f'"{field}" must be {allowed}')
+    return x
+
+
+def _joint_speed(speed) -> float:
+    """A fraction of the joint speeds; anything below 0.01 runs at 0.01."""
+    return max(_number(speed, "speed", 0, 1, above_lo=True), 0.01)
+
+
 class _Lock:
     """A re-entrant lock that is FAIR: it is handed to whoever has waited longest. With a plain lock, a thread that
     lets go and takes it again at once (the simulation loop, or a client polling the state) starves everyone else."""
@@ -630,9 +651,7 @@ class Sim:
 
     @staticmethod
     def _cap(L, ang, speed, acc=LINE_ACC):
-        speed = min(float(speed), LINE_SPEED_MAX)
-        if speed <= 0:
-            raise SimError(400, "bad_speed", "speed must be above 0")
+        speed = _number(speed, "speed", 0, LINE_SPEED_MAX, above_lo=True)
         v = min(speed / L if L > 1e-9 else math.inf, TURN_SPEED / ang if ang > 1e-9 else math.inf)
         acc_s = min(acc / L if L > 1e-9 else math.inf, TURN_ACC / ang if ang > 1e-9 else math.inf)
         return (v, acc_s) if math.isfinite(v) else (1e6, 1e9)
@@ -687,7 +706,7 @@ class Sim:
             a = self._arm(arm)
             self._ready(a)
             q1 = self._limits(joints)
-            speed = float(np.clip(speed, 0.01, 1.0))
+            speed = _joint_speed(speed)
             (traj,) = time_param([self._path_joint(a, q1)], speed)
             return {"ok": True, **self._commit({arm: traj}, "joint", check)[arm]}
 
@@ -697,7 +716,7 @@ class Sim:
             a = self._arm(arm)
             self._ready(a)
             q1 = self._solve(a, T_world, a.q_end(), config)
-            speed = float(np.clip(speed, 0.01, 1.0))
+            speed = _joint_speed(speed)
             (traj,) = time_param([self._path_joint(a, q1)], speed)
             return {"ok": True, "joints": q1.tolist(), "config": R.config_of(q1), **self._commit({arm: traj}, "pose", check)[arm]}
 
@@ -716,6 +735,8 @@ class Sim:
         squeeze with (default the gripper's full force). Takes effect now."""
         with self.lock:
             a = self._arm(arm)
+            if width is not None:
+                width = _number(width, "width", 0, S.GRIPPER["stroke"])
             if action == "open":
                 width = 0.10
             elif action == "close":
@@ -723,11 +744,11 @@ class Sim:
             if width is None:
                 raise SimError(400, "bad_gripper", 'give "width" in metres, or "action": "open" | "close"')
             full = self.dyn["gripper"]["grip_force"]
-            if force is not None:
-                a.grip_force = float(np.clip(force, 1.0, full))
+            if force is not None:                                  # check everything before anything changes
+                a.grip_force = _number(force, "force", 1, full)
             f = a.grip_force or full
             self.m.actuator_forcerange[self.FA[arm]] = [-f, f]
-            a.grip_cmd = float(np.clip(width, 0.0, S.GRIPPER["stroke"]))
+            a.grip_cmd = width
             self._log(arm, "gripper", {"target": a.grip_cmd, "force_n": f})
             return {"ok": True, "target": a.grip_cmd, "force_n": f,
                     "duration": round(abs(a.grip_ctrl - a.grip_cmd) / S.GRIPPER["jaw_speed"], 3)}
@@ -737,7 +758,7 @@ class Sim:
         feedforward then holds that weight; without it the feedback has to, and collision detection is nearer."""
         with self.lock:
             a = self._arm(arm)
-            a.payload = float(np.clip(mass, 0.0, 100.0))
+            a.payload = _number(mass, "mass", 0, 100)
             self.mc.body_mass[self.pay[arm]] = max(a.payload, 1e-6)
             self._log(arm, "payload", {"kg": a.payload})
             return {"ok": True, "payload_kg": a.payload}
@@ -748,7 +769,8 @@ class Sim:
         the FOLLOWER when two arms hold one rigid part: it then gives way to the leader instead of fighting it."""
         with self.lock:
             a = self._arm(arm)
-            a.soft = float(np.clip(stiffness, 0.01, 1.0)) if enabled else None
+            stiffness = _number(stiffness, "stiffness", 0.01, 1)
+            a.soft = stiffness if enabled else None
             k = a.soft or 1.0
             self.gp[a.sl], self.gd[a.sl], self.gi[a.sl] = k, math.sqrt(k), 0.0 if a.soft else 1.0
             self.integ[a.sl] = 0
@@ -801,7 +823,7 @@ class Sim:
                 paths.append(Q)
                 if cap:
                     caps.append(cap)
-            trajs = time_param(paths, float(np.clip(speed, 0.01, 1.0)), caps)
+            trajs = time_param(paths, _joint_speed(speed), caps)
             return {"ok": True, "moves": self._commit({a.name: t for a, t in zip(arms, trajs)}, "together", check)}
 
     def _idle(self, arms):

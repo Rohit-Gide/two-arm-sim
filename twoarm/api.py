@@ -9,7 +9,7 @@ import numpy as np
 from . import robot as R
 from . import scene as S
 from .reality import Reality
-from .sim import LINE_SPEED, Sim, SimError
+from .sim import LINE_SPEED, Sim, SimError, _number
 
 ENDPOINTS = [
     ("GET", "/api", "this list"),
@@ -20,16 +20,16 @@ ENDPOINTS = [
     ("POST", "/api/ik", "{arm, pos, <orientation>, frame?} -> every joint solution inside the limits, nearest first"),
     ("POST", "/api/jacobian", "{arm, joints?} -> 6x6 Jacobian of the tcp (base frame), manipulability"),
     ("POST", "/api/check", "{a?: joints, b?: joints} -> would these poses collide; distance between the arms"),
-    ("POST", "/api/arm/{a|b}/move_joint", "{joints|joints_deg, speed 0-1, wait?} joint-interpolated move"),
-    ("POST", "/api/arm/{a|b}/move_pose", "{pos, <orientation>, config?, speed 0-1, wait?} joint-interpolated move to a tcp pose"),
-    ("POST", "/api/arm/{a|b}/move_line", "{pos, <orientation>, speed m/s, wait?} straight-line tcp move"),
-    ("POST", "/api/arm/{a|b}/gripper", '{width m | action "open"|"close", force N per jaw?, wait?} force-closed jaws; parts are held by friction'),
-    ("POST", "/api/arm/{a|b}/payload", "{mass kg} tell the controller what the arm carries (feedforward); 0 when it lets go"),
+    ("POST", "/api/arm/{a|b}/move_joint", "{joints|joints_deg, speed above 0 to 1, wait?} joint-interpolated move"),
+    ("POST", "/api/arm/{a|b}/move_pose", "{pos, <orientation>, config?, speed above 0 to 1, wait?} joint-interpolated move to a tcp pose"),
+    ("POST", "/api/arm/{a|b}/move_line", "{pos, <orientation>, speed m/s above 0 to 2, wait?} straight-line tcp move"),
+    ("POST", "/api/arm/{a|b}/gripper", '{width 0-0.12 m | action "open"|"close", force 1-500 N per jaw?, wait?} force-closed jaws; parts are held by friction'),
+    ("POST", "/api/arm/{a|b}/payload", "{mass 0-100 kg} tell the controller what the arm carries (feedforward); 0 when it lets go"),
     ("POST", "/api/arm/{a|b}/soft_float", "{enabled, stiffness 0.01-1} compliant servo (FANUC Soft Float): for the follower when both arms hold one part"),
     ("POST", "/api/arm/{a|b}/stop", "drop the arm's queued moves"),
     ("POST", "/api/arm/{a|b}/reset_fault", "clear a fault"),
-    ("POST", "/api/together/move", "{a: {type joint|pose|line, ...}, b: {...}, speed, wait?} both start and arrive together"),
-    ("POST", "/api/together/move_part", "{part, pos, <orientation>, speed m/s, wait?} move a part every holder keeps hold of"),
+    ("POST", "/api/together/move", "{a: {type joint|pose|line, ...}, b: {...}, speed above 0 to 1, wait?} both start and arrive together"),
+    ("POST", "/api/together/move_part", "{part, pos, <orientation>, speed m/s above 0 to 2, wait?} move a part every holder keeps hold of"),
     ("POST", "/api/wait", "{arms?: [..], timeout?} block until at rest (409 if an arm faults)"),
     ("POST", "/api/stop", "drop every queued move"),
     ("POST", "/api/reset", '{seed?, only?, ideal?} everything back to the start; "seed": n rebuilds the world with another draw of the real-world errors, "ideal": true with none'),
@@ -68,6 +68,10 @@ def joints_of(b: dict, required=True):
     if q is None and required:
         raise SimError(400, "bad_request", 'give "joints" (rad), "joints_deg" or "joints_fanuc_deg": 6 numbers')
     return q
+
+
+def _timeout(b: dict) -> float:
+    return _number(b.get("timeout", 120), "timeout", 0, math.inf)
 
 
 class Api:
@@ -165,9 +169,13 @@ class Api:
         except (KeyError, TypeError, ValueError) as e:
             return 400, {"ok": False, "error": "bad_request", "message": f"{type(e).__name__}: {e}"}
 
-    def _after(self, arms, b, out):
+    def _then_wait(self, b, command, arms=None):
+        """Run a command, then wait if asked to. The timeout is checked first, so a refused one starts nothing.
+        arms left out: the command's holders."""
+        timeout = _timeout(b)
+        out = command()
         if b.get("wait"):
-            out["wait"] = self.sim.wait(arms, float(b.get("timeout", 120)))
+            out["wait"] = self.sim.wait(arms or out["holders"], timeout)
         return out
 
     def _route(self, method, path, b, query):
@@ -224,17 +232,17 @@ class Api:
             arm, cmd = seg[2], seg[3]
             s._arm(arm)
             if cmd == "move_joint":
-                return self._after(arm, b, s.move_joint(arm, joints_of(b), b.get("speed", 1.0), check))
+                return self._then_wait(b, lambda: s.move_joint(arm, joints_of(b), b.get("speed", 1.0), check), arm)
             if cmd == "move_pose":
-                return self._after(arm, b, s.move_pose(arm, self._arm_pose(arm, b), b.get("speed", 1.0), b.get("config"), check))
+                return self._then_wait(b, lambda: s.move_pose(arm, self._arm_pose(arm, b), b.get("speed", 1.0), b.get("config"), check), arm)
             if cmd == "move_line":
-                return self._after(arm, b, s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check))
+                return self._then_wait(b, lambda: s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check), arm)
             if cmd == "gripper":
-                return self._after(arm, b, s.gripper(arm, b.get("width"), b.get("action"), b.get("force")))
+                return self._then_wait(b, lambda: s.gripper(arm, b.get("width"), b.get("action"), b.get("force")), arm)
             if cmd == "soft_float":
-                return s.soft_float(arm, bool(b.get("enabled", True)), float(b.get("stiffness", 0.1)))
+                return s.soft_float(arm, bool(b.get("enabled", True)), b.get("stiffness", 0.1))
             if cmd == "payload":
-                return s.set_payload(arm, float(b.get("mass", 0.0)))
+                return s.set_payload(arm, b.get("mass", 0.0))
             if cmd == "stop":
                 return s.stop(arm)
             if cmd == "reset_fault":
@@ -253,16 +261,15 @@ class Api:
                 specs[p] = spec
             if not specs:
                 raise SimError(400, "bad_request", 'give a move for "a" and/or "b"')
-            return self._after(list(specs), b, s.move_together(specs, b.get("speed", 1.0), check))
+            return self._then_wait(b, lambda: s.move_together(specs, b.get("speed", 1.0), check), list(specs))
         if path == "/api/together/move_part":
             name = b.get("part")
             if name not in s.parts:
                 raise SimError(404, "no_such_part", f"part '{name}' does not exist; parts are {list(s.parts)}")
             T = self._pose(b, None, s.parts[name]["T"][:3, :3])
-            r = s.move_part(name, T, b.get("speed", 0.25), check)
-            return self._after(r["holders"], b, r)
+            return self._then_wait(b, lambda: s.move_part(name, T, b.get("speed", 0.25), check))
         if path == "/api/wait":
-            return s.wait(b.get("arms"), float(b.get("timeout", 120)))
+            return s.wait(b.get("arms"), _timeout(b))
         if path == "/api/stop":
             return s.stop()
         if path == "/api/reset":
