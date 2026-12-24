@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlparse
@@ -34,10 +35,15 @@ def make_handler(api: Api):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Cache-Control", "no-store")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
 
         def do_OPTIONS(self):
+            self._answer_always(self._options)
+
+        def _options(self):
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -45,7 +51,27 @@ def make_handler(api: Api):
             self.send_header("Content-Length", "0")
             self.end_headers()
 
+        def _answer_always(self, handle):
+            try:
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self.close_connection = True                   # the body is not read, so nothing may follow it
+                    return self._json(411, {"ok": False, "error": "length_required",
+                                            "message": "send the body with Content-Length, not Transfer-Encoding"})
+                handle()
+            except ConnectionError:                                # the client went away: nobody to answer
+                self.close_connection = True
+            except Exception:
+                traceback.print_exc()
+                self.close_connection = True                       # the body may be unread
+                self._json(500, {"ok": False, "error": "internal", "message": "unexpected server error; see the server log"})
+
         def do_GET(self):
+            self._answer_always(self._get)
+
+        def do_POST(self):
+            self._answer_always(self._post)
+
+        def _get(self):
             u = urlparse(self.path)
             if u.path == "/api" or u.path.startswith("/api/"):
                 return self._json(*api.handle("GET", u.path, None, dict(parse_qsl(u.query))))
@@ -62,14 +88,19 @@ def make_handler(api: Api):
                         return
             self._json(404, {"ok": False, "error": "not_found", "message": self.path})
 
-        def do_POST(self):
+        def _post(self):
             u = urlparse(self.path)
-            n = int(self.headers.get("Content-Length") or 0)
+            length = (self.headers.get("Content-Length") or "0").strip()
+            if not (length.isascii() and length.isdigit() and len(length) <= 9):
+                self.close_connection = True                       # where the body ends is unknown
+                return self._json(400, {"ok": False, "error": "bad_request",
+                                        "message": "Content-Length must be the size of the body in bytes"})
+            n = int(length)
             try:
                 body = json.loads(self.rfile.read(n) or b"{}") if n else {}
                 if not isinstance(body, dict):
                     raise ValueError("the body must be a JSON object")
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
                 return self._json(400, {"ok": False, "error": "bad_json", "message": str(e)})
             self._json(*api.handle("POST", u.path, body, dict(parse_qsl(u.query))))
     return Handler

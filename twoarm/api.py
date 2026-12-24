@@ -8,7 +8,7 @@ import numpy as np
 
 from . import robot as R
 from . import scene as S
-from .reality import Reality
+from .reality import FACTOR_KEYS, Reality
 from .sim import LINE_SPEED, Sim, SimError, _number
 
 ENDPOINTS = [
@@ -37,6 +37,9 @@ ENDPOINTS = [
 ]
 
 
+POS_MAX = 10.0      # m from the origin on any axis, far outside the cell: a line is sampled every 2 mm before reach is known
+
+
 def pose_json(T) -> dict:
     T = np.asarray(T)
     return {"pos": [round(float(v), 6) for v in T[:3, 3]], "quat_wxyz": [round(float(v), 7) for v in R.R_to_quat(T[:3, :3])],
@@ -50,11 +53,80 @@ def _vec(b, key, n):
         return None
     try:
         a = np.array(v, float)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         a = None
     if a is None or a.shape != (n,) or not np.all(np.isfinite(a)):
         raise SimError(400, "bad_request", f'"{key}" must be {n} numbers')
     return a
+
+
+def _bad(message: str, code="bad_request") -> SimError:
+    return SimError(400, code, message)
+
+
+def _flag(b: dict, key: str, default: bool) -> bool:
+    v = b.get(key, default)
+    if not isinstance(v, bool):
+        raise _bad(f'"{key}" must be true or false')
+    return v
+
+
+def _angle(b: dict, key: str) -> float:
+    """An angle given in degrees, in radians."""
+    try:
+        x = float(b[key])
+    except (TypeError, ValueError, OverflowError):
+        x = math.nan
+    if not math.isfinite(x):
+        raise _bad(f'"{key}" must be a finite number of degrees')
+    return math.radians(x)
+
+
+def _numbers(b: dict, key: str, n: int):
+    a = _vec(b, key, n)
+    if a is None:
+        raise _bad(f'"{key}" must be {n} numbers')
+    return a
+
+
+def _quat(b: dict):
+    q = _numbers(b, "quat_wxyz", 4)
+    length = math.hypot(*q)
+    if not 0 < length < math.inf:
+        raise _bad('"quat_wxyz" must have a length above 0')
+    return q / length
+
+
+def _rotation(value):
+    """A 3x3 rotation, allowing the error of entries rounded to 3 decimals."""
+    try:
+        m = np.array(value, float)
+    except (TypeError, ValueError, OverflowError):
+        m = None
+    if (m is None or m.shape != (3, 3) or not np.all(np.abs(m) <= 1.01)
+            or np.abs(m.T @ m - np.eye(3)).max() > 2e-3 or np.linalg.det(m) < 0):
+        raise _bad('"matrix" must be a 3x3 rotation')
+    return m
+
+
+def _seed(value) -> int:
+    whole = type(value) is int or (type(value) is float and value.is_integer())
+    if not whole or value < 0:
+        raise _bad('"seed" must be a whole number, 0 or more')
+    return int(value)
+
+
+def _config(b: dict):
+    v = b.get("config")
+    if v is not None and not isinstance(v, str):
+        raise _bad('"config" must be text')
+    return v
+
+
+def _name(value, field: str) -> str:
+    if not isinstance(value, str):
+        raise _bad(f'"{field}" must be text')
+    return value
 
 
 def joints_of(b: dict, required=True):
@@ -86,18 +158,18 @@ class Api:
         pos = _vec(b, "pos", 3)
         if pos is None:
             raise SimError(400, "bad_request", '"pos" [x, y, z] in metres is required')
+        if np.any(np.abs(pos) > POS_MAX):
+            raise SimError(422, "out_of_range", f'"pos" must be within {POS_MAX:g} m of the origin on every axis')
         if "quat_wxyz" in b:
-            Rm = R.quat_to_R(_vec(b, "quat_wxyz", 4))
+            Rm = R.quat_to_R(_quat(b))
         elif "wpr_deg" in b:
-            Rm = R.wpr_to_R(*np.radians(_vec(b, "wpr_deg", 3)))
+            Rm = R.wpr_to_R(*np.radians(_numbers(b, "wpr_deg", 3)))
         elif "matrix" in b:
-            Rm = np.array(b["matrix"], float)
-            if Rm.shape != (3, 3) or abs(np.linalg.det(Rm) - 1) > 1e-3:
-                raise SimError(400, "bad_request", '"matrix" must be a 3x3 rotation')
+            Rm = _rotation(b["matrix"])
         elif "tool_down" in b:
-            Rm = R.tool_down(math.radians(float(b["tool_down"])))
+            Rm = R.tool_down(_angle(b, "tool_down"))
         elif "yaw_deg" in b:
-            Rm = R.rz(math.radians(float(b["yaw_deg"])))
+            Rm = R.rz(_angle(b, "yaw_deg"))
         elif default_R is not None:
             Rm = default_R
         else:
@@ -164,17 +236,15 @@ class Api:
         b, query = b or {}, query or {}
         try:
             return 200, self._route(method, path.rstrip("/") or "/", b, query)
-        except SimError as e:
+        except SimError as e:                           # anything else is a bug: server.py logs it and answers 500
             return e.status, e.as_dict()
-        except (KeyError, TypeError, ValueError) as e:
-            return 400, {"ok": False, "error": "bad_request", "message": f"{type(e).__name__}: {e}"}
 
     def _then_wait(self, b, command, arms=None):
         """Run a command, then wait if asked to. The timeout is checked first, so a refused one starts nothing.
         arms left out: the command's holders."""
-        timeout = _timeout(b)
+        timeout, wait = _timeout(b), _flag(b, "wait", False)
         out = command()
-        if b.get("wait"):
+        if wait:
             out["wait"] = self.sim.wait(arms or out["holders"], timeout)
         return out
 
@@ -189,7 +259,10 @@ class Api:
             if path == "/api/state":
                 return self.state()
             if path == "/api/events":
-                since = int(query.get("since", 0))
+                try:
+                    since = int(query.get("since", 0))
+                except ValueError:
+                    raise _bad('"since" must be a whole number') from None
                 with s.lock:
                     return {"events": [e for e in s.events if e["n"] > since], "last_event": s.event_n}
             if path == "/api/reality":
@@ -197,9 +270,8 @@ class Api:
             raise SimError(404, "not_found", f"no GET {path}; see GET /api")
         if method != "POST":
             raise SimError(405, "method", "use GET or POST")
-        check = bool(b.get("check", True))
         if path == "/api/fk":
-            arm = b.get("arm", "a")
+            arm = _name(b.get("arm", "a"), "arm")
             a = s._arm(arm)
             q = joints_of(b)
             frames = R.link_frames(q)
@@ -209,7 +281,7 @@ class Api:
                     "links": {n: pose_json(a.T_wb @ F) for n, F in zip(R.LINKS, frames)},
                     "config": R.config_of(q), "within_limits": bool(np.all((q >= R.Q_MIN) & (q <= R.Q_MAX)))}
         if path == "/api/ik":
-            arm = b.get("arm", "a")
+            arm = _name(b.get("arm", "a"), "arm")
             a = s._arm(arm)
             T = self._pose(b, arm)
             ref = joints_of({"joints": b["ref"]} if "ref" in b else {}, required=False)
@@ -221,26 +293,35 @@ class Api:
                             "config": R.config_of(q), "collides": c["collides"]})
             return {"ok": True, "arm": arm, "reachable": bool(out), "solutions": out}
         if path == "/api/jacobian":
-            a = s._arm(b.get("arm", "a"))
+            a = s._arm(_name(b.get("arm", "a"), "arm"))
             q = joints_of(b, required=False)
             q = a.q if q is None else q
             return {"ok": True, "jacobian": R.jacobian(q, S.GRIPPER["tcp_z"]).round(7).tolist(),
                     "manipulability": R.manipulability(q, S.GRIPPER["tcp_z"]), "frame": "base", "rows": "vx vy vz wx wy wz"}
         if path == "/api/check":
-            return s.check_pose({p: joints_of({"joints": b[p]} if isinstance(b[p], list) else b[p]) for p in s.arms if p in b})
+            poses = {}
+            for p in s.arms:
+                if p not in b:
+                    continue
+                if not isinstance(b[p], (list, dict)):
+                    raise _bad(f'"{p}" must be 6 joint angles, or an object with "joints" or "joints_deg"')
+                poses[p] = joints_of({"joints": b[p]} if isinstance(b[p], list) else b[p])
+            return s.check_pose(poses)
         if len(seg) == 4 and seg[:2] == ["api", "arm"]:
             arm, cmd = seg[2], seg[3]
             s._arm(arm)
             if cmd == "move_joint":
-                return self._then_wait(b, lambda: s.move_joint(arm, joints_of(b), b.get("speed", 1.0), check), arm)
+                return self._then_wait(b, lambda: s.move_joint(arm, joints_of(b), b.get("speed", 1.0), _flag(b, "check", True)), arm)
             if cmd == "move_pose":
-                return self._then_wait(b, lambda: s.move_pose(arm, self._arm_pose(arm, b), b.get("speed", 1.0), b.get("config"), check), arm)
+                return self._then_wait(b, lambda: s.move_pose(arm, self._arm_pose(arm, b), b.get("speed", 1.0), _config(b), _flag(b, "check", True)), arm)
             if cmd == "move_line":
-                return self._then_wait(b, lambda: s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), check), arm)
+                return self._then_wait(b, lambda: s.move_line(arm, self._arm_pose(arm, b), b.get("speed", LINE_SPEED), _flag(b, "check", True)), arm)
             if cmd == "gripper":
+                if b.get("action") not in (None, "open", "close"):
+                    raise _bad('"action" must be "open" or "close"', "bad_gripper")
                 return self._then_wait(b, lambda: s.gripper(arm, b.get("width"), b.get("action"), b.get("force")), arm)
             if cmd == "soft_float":
-                return s.soft_float(arm, bool(b.get("enabled", True)), b.get("stiffness", 0.1))
+                return s.soft_float(arm, _flag(b, "enabled", True), b.get("stiffness", 0.1))
             if cmd == "payload":
                 return s.set_payload(arm, b.get("mass", 0.0))
             if cmd == "stop":
@@ -252,30 +333,46 @@ class Api:
             for p in s.arms:
                 if p not in b:
                     continue
+                if not isinstance(b[p], dict):
+                    raise _bad(f'"{p}" must be an object that describes a move')
                 spec = dict(b[p])
                 kind = spec.setdefault("type", "joint")
                 if kind == "joint":
                     spec["joints"] = joints_of(spec)
                 else:
+                    _config(spec)
                     spec["T"] = self._arm_pose(p, spec)
                 specs[p] = spec
             if not specs:
                 raise SimError(400, "bad_request", 'give a move for "a" and/or "b"')
-            return self._then_wait(b, lambda: s.move_together(specs, b.get("speed", 1.0), check), list(specs))
+            return self._then_wait(b, lambda: s.move_together(specs, b.get("speed", 1.0), _flag(b, "check", True)), list(specs))
         if path == "/api/together/move_part":
             name = b.get("part")
+            if name is not None:
+                _name(name, "part")
             if name not in s.parts:
                 raise SimError(404, "no_such_part", f"part '{name}' does not exist; parts are {list(s.parts)}")
             T = self._pose(b, None, s.parts[name]["T"][:3, :3])
-            return self._then_wait(b, lambda: s.move_part(name, T, b.get("speed", 0.25), check))
+            return self._then_wait(b, lambda: s.move_part(name, T, b.get("speed", 0.25), _flag(b, "check", True)))
         if path == "/api/wait":
-            return s.wait(b.get("arms"), _timeout(b))
+            arms = b.get("arms")
+            if not (arms is None or isinstance(arms, str) or isinstance(arms, list) and all(isinstance(n, str) for n in arms)):
+                raise _bad('"arms" must be an arm name or a list of them')
+            return s.wait(arms, _timeout(b))
         if path == "/api/stop":
             return s.stop()
         if path == "/api/reset":
-            if b.get("ideal"):
+            ideal, only = _flag(b, "ideal", False), b.get("only")
+            seed = _seed(b["seed"]) if "seed" in b else None
+            if only is not None:
+                names = [only] if isinstance(only, str) else only
+                if not isinstance(names, list) or not all(isinstance(n, str) and n in FACTOR_KEYS for n in names):
+                    raise _bad(f'"only" must be one of {list(FACTOR_KEYS)}, or a list of them')
+                if ideal or seed is None:
+                    raise _bad('"only" needs a "seed", and cannot go with "ideal": true')
+            if ideal:
                 return s.reset(Reality.ideal())
-            if "seed" in b:
-                return {**s.reset(Reality.sample(int(b["seed"]), only=b.get("only"))), "reality": s.reality.summary()}
+            if seed is not None:
+                return {**s.reset(Reality.sample(seed, only=only)), "reality": s.reality.summary()}
             return s.reset()
         raise SimError(404, "not_found", f"no POST {path}; see GET /api")
