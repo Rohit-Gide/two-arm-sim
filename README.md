@@ -113,7 +113,7 @@ Replace `{arm}` with `a` or `b`.
 | `POST /api/arm/{arm}/gripper` | `action` `open`/`close` or `width` m, `force` N (500 if left out) | jaws; parts are held by friction |
 | `POST /api/arm/{arm}/payload` | `mass` kg | tell the controller what the arm carries |
 | `POST /api/arm/{arm}/soft_float` | `enabled`, `stiffness` 0.01-1 | make the arm compliant |
-| `POST /api/arm/{arm}/stop` | | drop its queued moves |
+| `POST /api/arm/{arm}/stop` | | drop its queued moves and brake along its path |
 | `POST /api/arm/{arm}/reset_fault` | | clear a fault |
 
 Orientation is one of `tool_down: <yaw deg>`, `wpr_deg: [W, P, R]` (FANUC), `quat_wxyz`, or a 3x3 `matrix`. Leave it

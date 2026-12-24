@@ -260,6 +260,36 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
     return res
 
 
+def _at(rows, u):
+    """The command u rows (not a whole number) along rows."""
+    i = min(int(u), len(rows) - 1)
+    return rows[i] + (u - i) * (rows[min(i + 1, len(rows) - 1)] - rows[i])
+
+
+def _brake(rows, last_step, a_max):
+    """Re-time commands to come to rest as soon as the acceleration limits allow, without leaving their path.
+    rows: [N, J], one per cycle, the one given now first. last_step: how far the cycle before went.
+    Returns the commands from the next cycle on. All J joints share one pace, so arms braked together stay in step."""
+    u, pace, step, out = 0.0, 1.0, last_step, []                   # u: rows covered so far; pace: rows per cycle, 1 to 0
+    while pace > 0:
+        here = _at(rows, u)
+        ks = sorted({0.0, min(math.floor(u) + 1 - u, pace), pace})  # the path is straight between these paces
+        moves = [_at(rows, u + k) - here for k in ks]
+        # Keeping the pace is always allowed: where the path itself uses up a joint's acceleration, braking has to wait.
+        room = np.maximum(a_max * DT ** 2, np.abs(moves[-1] - step)) + 1e-12
+        for k0, k1, m0, m1 in zip(ks, ks[1:], moves, moves[1:]):   # the slowest pace that keeps every joint within room
+            with np.errstate(divide="ignore", invalid="ignore"):   # a joint that stands still limits nothing (+-inf)
+                x = np.array([step - room - m0, step + room - m0]) / (m1 - m0)
+            lo, hi = max(0.0, x.min(0).max()), min(1.0, x.max(0).min())
+            if lo <= hi:
+                pace = k0 + lo * (k1 - k0)
+                break
+        u += pace
+        out.append(_at(rows, u))
+        step = out[-1] - here
+    return np.array(out)
+
+
 # ------------------------------------------------------------------ the cell
 class Sim:
     def __init__(self, realtime: bool = True, reality: Reality | None = None):
@@ -778,10 +808,18 @@ class Sim:
             return {"ok": True, "soft_float": a.soft}
 
     def stop(self, arm=None):
-        """Drop everything queued; the arm brakes onto the command it had. arm=None: both."""
+        """Drop everything queued and brake along the path the arm was on. arm=None: both, at one pace, so that they
+        pass only through positions the planner checked together. What is left in buf is the braking."""
         with self.lock:
-            for a in ([self._arm(arm)] if arm else self.arms.values()):
-                a.buf = np.zeros((0, 6))
+            arms = [self._arm(arm)] if arm else list(self.arms.values())
+            going = [a for a in arms if len(a.buf)]
+            if going:
+                n = max(len(a.buf) for a in going)
+                rows = np.hstack([np.vstack([a.q_cmd] + [a.planned(k) for k in range(n)]) for a in going])
+                rows = _brake(rows, np.hstack([a.v_cmd * DT for a in going]), np.tile(R.A_MAX, len(going)))
+                for a, q in zip(going, np.split(rows, len(going), axis=1)):
+                    a.buf = q
+            for a in arms:
                 a.moves.clear()
                 self._log(a.name, "stop", {})
             return {"ok": True}

@@ -117,7 +117,7 @@ ex("POST", "/api/arm/a/move_line", {"pos": [-0.3, 0.2, 0.8], "speed": 0.25, "wai
 ex("POST", "/api/arm/a/move_pose", {"pos": [3.0, 0, 1.0], "tool_down": 0}, note="A refused move, for example out of reach:")
 call("POST", "/api/arm/a/move_pose", {"pos": [0, 0, 1.2], "tool_down": 0, "speed": 0.2})
 ex("POST", "/api/arm/b/move_pose", {"pos": [0.0, 0.0, 1.2], "tool_down": 0}, note="...or into the other arm's path (arm A is on its way to the same point):")
-ex("POST", "/api/arm/a/stop", {}, note="Drop the arm's queued moves; its motors brake it onto the command it had. `POST /api/stop` does it for both.")
+ex("POST", "/api/arm/a/stop", {}, note="Drop the arm's queued moves and brake along the path it was on, as hard as the joints' acceleration limits allow (0.25 s from full speed on most paths, a little longer where the path itself uses up the acceleration). The reply comes at once and is only `{\"ok\": true}`. In `GET /api/state`, the arm's `queued_moves` is then 0, `queued_s` is the braking time left, and `status` is `moving` until the arm rests, which is what `wait` waits for. A move sent meanwhile starts from where the arm will rest; a two-arm move is refused with 409 `busy` until then. `POST /api/stop` stops both arms at one pace, so arms moving together stay in step.")
 call("POST", "/api/reset", {})
 call("POST", "/api/arm/a/gripper", {"action": "open"})
 call("POST", "/api/arm/a/move_pose", {"pos": [-1.10, 1.0, 0.95], "tool_down": 0, "wait": True})
