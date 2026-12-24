@@ -45,6 +45,7 @@ PENETRATION = 0.002              # m, the planner refuses a path that overlaps d
 LINE_SPEED = 0.5                 # m/s default for straight-line moves
 LINE_SPEED_MAX = 2.0             # m/s, the M-20iA's programmed maximum
 LINE_ACC = 5.0                   # m/s^2 ASSUMPTION
+MOVE_S_MAX = 600.0               # s, a longer move is refused: its plan has one row per cycle, built under the lock
 TURN_SPEED = math.radians(180)   # rad/s cap for the tool's turning on a straight-line move
 TURN_ACC = math.radians(720)
 GRIP_ON_N = 5.0                  # a part counts as held when both jaws press on it with at least this
@@ -59,6 +60,27 @@ class SimError(Exception):
 
     def as_dict(self):
         return {"ok": False, "error": self.code, "message": self.message, **self.detail}
+
+
+def _number(value, field: str, lo: float, hi: float, above_lo=False) -> float:
+    """A commanded number: refused, never clipped. 400 if it is not a finite number, 422 if it is outside the range."""
+    allowed = f"above {lo:g} and at most {hi:g}" if above_lo else f"from {lo:g} to {hi:g}"
+    if hi == math.inf:
+        allowed = f"{lo:g} or more"
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        x = math.nan
+    if not math.isfinite(x):
+        raise SimError(400, "bad_request", f'"{field}" must be a finite number {allowed}')
+    if not (lo <= x <= hi) or (above_lo and x == lo):
+        raise SimError(422, "out_of_range", f'"{field}" must be {allowed}')
+    return x
+
+
+def _joint_speed(speed) -> float:
+    """A fraction of the joint speeds; anything below 0.01 runs at 0.01."""
+    return max(_number(speed, "speed", 0, 1, above_lo=True), 0.01)
 
 
 class _Lock:
@@ -142,7 +164,7 @@ class Arm:
         self.moves = collections.deque()          # (move id, rows left when it ends)
         self.grip = 0.10                          # measured opening between the fingers, m
         self.grip_cmd = self.grip_ctrl = 0.10     # where it is told to go / where the jaw drive is now
-        self.grip_force = None                    # N per jaw; None = the gripper's full force
+        self.grip_force = None                    # N per jaw, from the last command; None = full force
         self.grip_vel = 0.0
         self.grip_n = 0.0                         # measured squeeze on the part, N (mean of the two jaws)
         self.holding = None
@@ -190,12 +212,17 @@ class Arm:
 
 
 # ------------------------------------------------------------------ time parametrisation
-def _trapezoid(v: float, a: float) -> np.ndarray:
-    """s(t) from 0 to 1 at cycle times, top speed v (1/s), acceleration a (1/s^2)."""
+def _trapezoid_times(v: float, a: float):
+    """(top speed reached, its ramp time, total time) of s(t) from 0 to 1. A speed of 0 never arrives."""
     if v * v / a > 1.0:
         v = math.sqrt(a)
     ta = v / a
-    T = 1.0 / v + ta
+    return v, ta, 1.0 / v + ta if v > 0 else math.inf
+
+
+def _trapezoid(v: float, a: float) -> np.ndarray:
+    """s(t) from 0 to 1 at cycle times, top speed v (1/s), acceleration a (1/s^2)."""
+    v, ta, T = _trapezoid_times(v, a)
     t = np.arange(0, math.ceil(T / DT) + 1) * DT
     s = np.where(t < ta, 0.5 * a * t * t, np.where(t < T - ta, v * (t - ta / 2), 1.0 - 0.5 * a * np.clip(T - t, 0, None) ** 2))
     s[-1] = 1.0
@@ -218,6 +245,10 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
         return [Q[-1:].copy() for Q in paths]
     out = None
     for _ in range(6):
+        lasts = _trapezoid_times(v_s, a_s)[2] + SMOOTH_S          # known before a row is built
+        if lasts > MOVE_S_MAX:
+            raise SimError(422, "out_of_range", f'"speed" is too low: the move would last {lasts:.6g} s, '
+                           f"and the limit is {MOVE_S_MAX:g} s")
         s = _trapezoid(v_s, a_s)
         out = [np.stack([np.interp(s, np.linspace(0, 1, len(Q)), Q[:, j]) for j in range(6)], axis=1) for Q in paths]
         worst = 1.0                                                # path curvature adds acceleration: slow down for it
@@ -237,6 +268,36 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
         Qs[-1] = Q[-1]
         res.append(Qs[1:])
     return res
+
+
+def _at(rows, u):
+    """The command u rows (not a whole number) along rows."""
+    i = min(int(u), len(rows) - 1)
+    return rows[i] + (u - i) * (rows[min(i + 1, len(rows) - 1)] - rows[i])
+
+
+def _brake(rows, last_step, a_max):
+    """Re-time commands to come to rest as soon as the acceleration limits allow, without leaving their path.
+    rows: [N, J], one per cycle, the one given now first. last_step: how far the cycle before went.
+    Returns the commands from the next cycle on. All J joints share one pace, so arms braked together stay in step."""
+    u, pace, step, out = 0.0, 1.0, last_step, []                   # u: rows covered so far; pace: rows per cycle, 1 to 0
+    while pace > 0:
+        here = _at(rows, u)
+        ks = sorted({0.0, min(math.floor(u) + 1 - u, pace), pace})  # the path is straight between these paces
+        moves = [_at(rows, u + k) - here for k in ks]
+        # Keeping the pace is always allowed: where the path itself uses up a joint's acceleration, braking has to wait.
+        room = np.maximum(a_max * DT ** 2, np.abs(moves[-1] - step)) + 1e-12
+        for k0, k1, m0, m1 in zip(ks, ks[1:], moves, moves[1:]):   # the slowest pace that keeps every joint within room
+            with np.errstate(divide="ignore", invalid="ignore"):   # a joint that stands still limits nothing (+-inf)
+                x = np.array([step - room - m0, step + room - m0]) / (m1 - m0)
+            lo, hi = max(0.0, x.min(0).max()), min(1.0, x.max(0).min())
+            if lo <= hi:
+                pace = k0 + lo * (k1 - k0)
+                break
+        u += pace
+        out.append(_at(rows, u))
+        step = out[-1] - here
+    return np.array(out)
 
 
 # ------------------------------------------------------------------ the cell
@@ -630,9 +691,7 @@ class Sim:
 
     @staticmethod
     def _cap(L, ang, speed, acc=LINE_ACC):
-        speed = min(float(speed), LINE_SPEED_MAX)
-        if speed <= 0:
-            raise SimError(400, "bad_speed", "speed must be above 0")
+        speed = _number(speed, "speed", 0, LINE_SPEED_MAX, above_lo=True)
         v = min(speed / L if L > 1e-9 else math.inf, TURN_SPEED / ang if ang > 1e-9 else math.inf)
         acc_s = min(acc / L if L > 1e-9 else math.inf, TURN_ACC / ang if ang > 1e-9 else math.inf)
         return (v, acc_s) if math.isfinite(v) else (1e6, 1e9)
@@ -687,7 +746,7 @@ class Sim:
             a = self._arm(arm)
             self._ready(a)
             q1 = self._limits(joints)
-            speed = float(np.clip(speed, 0.01, 1.0))
+            speed = _joint_speed(speed)
             (traj,) = time_param([self._path_joint(a, q1)], speed)
             return {"ok": True, **self._commit({arm: traj}, "joint", check)[arm]}
 
@@ -697,7 +756,7 @@ class Sim:
             a = self._arm(arm)
             self._ready(a)
             q1 = self._solve(a, T_world, a.q_end(), config)
-            speed = float(np.clip(speed, 0.01, 1.0))
+            speed = _joint_speed(speed)
             (traj,) = time_param([self._path_joint(a, q1)], speed)
             return {"ok": True, "joints": q1.tolist(), "config": R.config_of(q1), **self._commit({arm: traj}, "pose", check)[arm]}
 
@@ -713,9 +772,11 @@ class Sim:
 
     def gripper(self, arm, width=None, action=None, force=None):
         """Set the opening the jaws go to (m). action: "open" (0.10) or "close" (0). force: N per jaw the jaws may
-        squeeze with (default the gripper's full force). Takes effect now."""
+        squeeze with (default the gripper's full force, whatever the last command used). Takes effect now."""
         with self.lock:
             a = self._arm(arm)
+            if width is not None:
+                width = _number(width, "width", 0, S.GRIPPER["stroke"])
             if action == "open":
                 width = 0.10
             elif action == "close":
@@ -723,11 +784,9 @@ class Sim:
             if width is None:
                 raise SimError(400, "bad_gripper", 'give "width" in metres, or "action": "open" | "close"')
             full = self.dyn["gripper"]["grip_force"]
-            if force is not None:
-                a.grip_force = float(np.clip(force, 1.0, full))
-            f = a.grip_force or full
+            f = a.grip_force = full if force is None else _number(force, "force", 1, full)   # refused before it is set
             self.m.actuator_forcerange[self.FA[arm]] = [-f, f]
-            a.grip_cmd = float(np.clip(width, 0.0, S.GRIPPER["stroke"]))
+            a.grip_cmd = width
             self._log(arm, "gripper", {"target": a.grip_cmd, "force_n": f})
             return {"ok": True, "target": a.grip_cmd, "force_n": f,
                     "duration": round(abs(a.grip_ctrl - a.grip_cmd) / S.GRIPPER["jaw_speed"], 3)}
@@ -737,7 +796,7 @@ class Sim:
         feedforward then holds that weight; without it the feedback has to, and collision detection is nearer."""
         with self.lock:
             a = self._arm(arm)
-            a.payload = float(np.clip(mass, 0.0, 100.0))
+            a.payload = _number(mass, "mass", 0, 100)
             self.mc.body_mass[self.pay[arm]] = max(a.payload, 1e-6)
             self._log(arm, "payload", {"kg": a.payload})
             return {"ok": True, "payload_kg": a.payload}
@@ -748,7 +807,8 @@ class Sim:
         the FOLLOWER when two arms hold one rigid part: it then gives way to the leader instead of fighting it."""
         with self.lock:
             a = self._arm(arm)
-            a.soft = float(np.clip(stiffness, 0.01, 1.0)) if enabled else None
+            stiffness = _number(stiffness, "stiffness", 0.01, 1)
+            a.soft = stiffness if enabled else None
             k = a.soft or 1.0
             self.gp[a.sl], self.gd[a.sl], self.gi[a.sl] = k, math.sqrt(k), 0.0 if a.soft else 1.0
             self.integ[a.sl] = 0
@@ -758,10 +818,18 @@ class Sim:
             return {"ok": True, "soft_float": a.soft}
 
     def stop(self, arm=None):
-        """Drop everything queued; the arm brakes onto the command it had. arm=None: both."""
+        """Drop everything queued and brake along the path the arm was on. arm=None: both, at one pace, so that they
+        pass only through positions the planner checked together. What is left in buf is the braking."""
         with self.lock:
-            for a in ([self._arm(arm)] if arm else self.arms.values()):
-                a.buf = np.zeros((0, 6))
+            arms = [self._arm(arm)] if arm else list(self.arms.values())
+            going = [a for a in arms if len(a.buf)]
+            if going:
+                n = max(len(a.buf) for a in going)
+                rows = np.hstack([np.vstack([a.q_cmd] + [a.planned(k) for k in range(n)]) for a in going])
+                rows = _brake(rows, np.hstack([a.v_cmd * DT for a in going]), np.tile(R.A_MAX, len(going)))
+                for a, q in zip(going, np.split(rows, len(going), axis=1)):
+                    a.buf = q
+            for a in arms:
                 a.moves.clear()
                 self._log(a.name, "stop", {})
             return {"ok": True}
@@ -801,7 +869,7 @@ class Sim:
                 paths.append(Q)
                 if cap:
                     caps.append(cap)
-            trajs = time_param(paths, float(np.clip(speed, 0.01, 1.0)), caps)
+            trajs = time_param(paths, _joint_speed(speed), caps)
             return {"ok": True, "moves": self._commit({a.name: t for a, t in zip(arms, trajs)}, "together", check)}
 
     def _idle(self, arms):
