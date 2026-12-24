@@ -163,7 +163,7 @@ class Arm:
         self.moves = collections.deque()          # (move id, rows left when it ends)
         self.grip = 0.10                          # measured opening between the fingers, m
         self.grip_cmd = self.grip_ctrl = 0.10     # where it is told to go / where the jaw drive is now
-        self.grip_force = None                    # N per jaw; None = the gripper's full force
+        self.grip_force = None                    # N per jaw, from the last command; None = full force
         self.grip_vel = 0.0
         self.grip_n = 0.0                         # measured squeeze on the part, N (mean of the two jaws)
         self.holding = None
@@ -732,7 +732,7 @@ class Sim:
 
     def gripper(self, arm, width=None, action=None, force=None):
         """Set the opening the jaws go to (m). action: "open" (0.10) or "close" (0). force: N per jaw the jaws may
-        squeeze with (default the gripper's full force). Takes effect now."""
+        squeeze with (default the gripper's full force, whatever the last command used). Takes effect now."""
         with self.lock:
             a = self._arm(arm)
             if width is not None:
@@ -744,9 +744,7 @@ class Sim:
             if width is None:
                 raise SimError(400, "bad_gripper", 'give "width" in metres, or "action": "open" | "close"')
             full = self.dyn["gripper"]["grip_force"]
-            if force is not None:                                  # check everything before anything changes
-                a.grip_force = _number(force, "force", 1, full)
-            f = a.grip_force or full
+            f = a.grip_force = full if force is None else _number(force, "force", 1, full)   # refused before it is set
             self.m.actuator_forcerange[self.FA[arm]] = [-f, f]
             a.grip_cmd = width
             self._log(arm, "gripper", {"target": a.grip_cmd, "force_n": f})

@@ -110,7 +110,7 @@ Replace `{arm}` with `a` or `b`.
 | `POST /api/arm/{arm}/move_joint` | `joints` (rad) or `joints_deg`, `speed` above 0 to 1 | joint move |
 | `POST /api/arm/{arm}/move_pose` | `pos`, orientation, `speed` above 0 to 1 | joint move ending with the tool at a pose |
 | `POST /api/arm/{arm}/move_line` | `pos`, orientation, `speed` m/s | straight-line tool move |
-| `POST /api/arm/{arm}/gripper` | `action` `open`/`close` or `width` m, `force` N | jaws; parts are held by friction |
+| `POST /api/arm/{arm}/gripper` | `action` `open`/`close` or `width` m, `force` N (500 if left out) | jaws; parts are held by friction |
 | `POST /api/arm/{arm}/payload` | `mass` kg | tell the controller what the arm carries |
 | `POST /api/arm/{arm}/soft_float` | `enabled`, `stiffness` 0.01-1 | make the arm compliant |
 | `POST /api/arm/{arm}/stop` | | drop its queued moves |

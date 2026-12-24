@@ -123,7 +123,7 @@ call("POST", "/api/arm/a/gripper", {"action": "open"})
 call("POST", "/api/arm/a/move_pose", {"pos": [-1.10, 1.0, 0.95], "tool_down": 0, "wait": True})
 call("POST", "/api/arm/a/move_line", {"pos": [-1.10, 1.0, 0.775], "wait": True})
 ex("POST", "/api/arm/a/gripper", {"action": "close", "force": 500, "wait": True},
-   note="Send the jaws to an opening: `width` (m, 0-0.12), or `\"action\": \"open\"` (0.10) / `\"close\"` (0). `force` is the most each jaw may squeeze with, N, 1-500 (default 500). The jaws are geared together and stop where the part stops them; the part is then held by friction alone (jaw pads 0.9): too little force, too much weight or too hard a move and it slips. Here arm A closes on the 3.4 kg bar:")
+   note="Send the jaws to an opening: `width` (m, 0-0.12), or `\"action\": \"open\"` (0.10) / `\"close\"` (0). `force` is the most each jaw may squeeze with, N, 1-500; it counts for this command only, and without it the jaws use the full 500. The jaws are geared together and stop where the part stops them; the part is then held by friction alone (jaw pads 0.9): too little force, too much weight or too hard a move and it slips. Here arm A closes on the 3.4 kg bar:")
 ex("POST", "/api/arm/a/payload", {"mass": 3.4},
    note="Tell the arm's controller what it carries, `mass` 0-100 kg at the tcp (a FANUC `PAYLOAD` instruction). Its feedforward then supplies the torque for that weight. Undeclared, the feedback has to hold it: the arm sags more while moving and is nearer a `collision_detect` trip. Set it back to 0 after letting go.")
 call("POST", "/api/arm/a/move_line", {"pos": [-1.10, 1.0, 1.0], "wait": True})
