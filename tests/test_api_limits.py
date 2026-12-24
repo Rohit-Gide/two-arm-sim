@@ -4,6 +4,7 @@ import math
 import numpy as np
 import pytest
 
+from twoarm import sim as sim_module
 from twoarm.api import Api
 from twoarm.sim import Sim
 
@@ -117,3 +118,55 @@ def test_a_bad_timeout_is_refused_before_anything_starts(api, monkeypatch, path,
         beam["held"], beam["rel"], beam["T"] = ["a"], {"a": np.eye(4)}, tcp   # as if arm a held it at its tcp
         body = {"part": "beam", "pos": (tcp[:3, 3] - [0, 0, 0.05]).tolist()}
     refused(api, path, {**body, "wait": True, "timeout": timeout, "check": False}, status, "timeout")
+
+
+# ------------------------------------------------------------------ a line so slow that it would last more than 600 s
+LINE_MOVES = ["move_line", "together", "move_part"]
+
+
+def line_move(api, kind, distance, check=False):
+    """The request for a line `distance` m straight down with arm a's tcp, or with the part it holds there."""
+    tcp = api.sim.arms["a"].tcp_world()
+    pose = {"pos": (tcp[:3, 3] - [0, 0, distance]).tolist(), "tool_down": 0}
+    if kind == "move_line":
+        return "/api/arm/a/move_line", lambda speed: {**pose, "speed": speed, "check": check}
+    if kind == "together":
+        return "/api/together/move", lambda speed: {"a": {"type": "line", **pose, "speed": speed}, "check": check}
+    beam = api.sim.parts["beam"]
+    beam["held"], beam["rel"], beam["T"] = ["a"], {"a": np.eye(4)}, tcp       # as if arm a held it at its tcp
+    return "/api/together/move_part", lambda speed: {"part": "beam", "pos": pose["pos"], "speed": speed, "check": check}
+
+
+@pytest.fixture()
+def no_long_plans(monkeypatch):
+    """Fail at once, and do not use up the memory, if the rows of a plan far over the limit are about to be built."""
+    build = sim_module._trapezoid
+
+    def guarded(v, a):
+        assert v > 1 / 1000, f"the rows of a plan that lasts {1 / v if v else math.inf:g} s were about to be built"
+        return build(v, a)
+    monkeypatch.setattr(sim_module, "_trapezoid", guarded)
+
+
+@pytest.mark.parametrize("speed", [0.3 / 700, 1e-6, 5e-324])
+@pytest.mark.parametrize("kind", LINE_MOVES)
+def test_a_line_that_would_last_too_long_is_refused_before_it_is_planned(api, no_long_plans, kind, speed):
+    path, body = line_move(api, kind, 0.3)
+    refused(api, path, body(speed), 422, "speed")
+
+
+def test_the_refusal_says_how_long_the_move_would_last_and_the_limit(api):
+    path, body = line_move(api, "move_line", 0.3)
+    _, r = api.handle("POST", path, body(0.3 / 700))
+    assert "would last 700.04 s" in r["message"] and "limit is 600 s" in r["message"], r
+
+
+@pytest.mark.parametrize("kind", LINE_MOVES)
+def test_a_slow_short_line_and_a_line_just_inside_the_limit_still_work(api, kind):
+    for distance, speed, lasts in [(0.005, 0.001, 5), (0.3, 0.3 / 590, 590)]:
+        api = Api(Sim(realtime=False))
+        path, body = line_move(api, kind, distance)
+        status, r = api.handle("POST", path, body(speed))
+        assert status == 200, r
+        moves = r["moves"]["a"] if "moves" in r else r
+        assert moves["duration"] == pytest.approx(lasts, abs=0.1)

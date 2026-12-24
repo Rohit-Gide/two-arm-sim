@@ -28,7 +28,7 @@ with `python3 docs/make_api_md.py`.
 | 409 | `not_held` | `move_part` on a part no gripper is squeezing |
 | 409 | `fault` | returned by `wait` when an arm faulted; `faults` has the details |
 | 422 | `unreachable`, `joint_limit`, `singularity` | the arm cannot do it |
-| 422 | `out_of_range` | a speed, width, force, mass, stiffness or timeout outside its range; `message` names the field and the range |
+| 422 | `out_of_range` | a speed, width, force, mass, stiffness or timeout outside its range; `message` names the field and the range. Also a line so slow that the move would last more than 600 s: `message` names `speed`, how long it would last and the limit |
 
 **Faults** -- raised by the arm's own protection from what it MEASURES; the arm stops where it is and ignores moves until `reset_fault`.
 
@@ -184,7 +184,7 @@ Response
 
 ### `POST /api/arm/a/move_line`
 
-Straight-line move of the tcp. `speed` in m/s, above 0 and at most 2.0 (default 0.5). The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.
+Straight-line move of the tcp. `speed` in m/s, above 0 and at most 2.0 (default 0.5). A move that would last more than 600 s is refused with 422 `out_of_range`. The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.
 
 Request
 
@@ -325,7 +325,7 @@ Response
 
 ### `POST /api/together/move`
 
-Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s, above 0 and at most 2.0) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. The top-level `speed` is above 0 and at most 1 (default 1). Both arms must be at rest. One arm alone is allowed.
+Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s, above 0 and at most 2.0, and the move may not last more than 600 s) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. The top-level `speed` is above 0 and at most 1 (default 1). Both arms must be at rest. One arm alone is allowed.
 
 Request
 
@@ -341,7 +341,7 @@ Response
 
 ### `POST /api/together/move_part`
 
-Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s, above 0 and at most 2.0 (default 0.25). Here both arms have closed on the 20.7 kg billet, both still stiff:
+Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s, above 0 and at most 2.0 (default 0.25). A move that would last more than 600 s is refused with 422 `out_of_range`. Here both arms have closed on the 20.7 kg billet, both still stiff:
 
 Request
 

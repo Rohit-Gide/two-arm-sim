@@ -45,6 +45,7 @@ PENETRATION = 0.002              # m, the planner refuses a path that overlaps d
 LINE_SPEED = 0.5                 # m/s default for straight-line moves
 LINE_SPEED_MAX = 2.0             # m/s, the M-20iA's programmed maximum
 LINE_ACC = 5.0                   # m/s^2 ASSUMPTION
+MOVE_S_MAX = 600.0               # s, a longer move is refused: its plan has one row per cycle, built under the lock
 TURN_SPEED = math.radians(180)   # rad/s cap for the tool's turning on a straight-line move
 TURN_ACC = math.radians(720)
 GRIP_ON_N = 5.0                  # a part counts as held when both jaws press on it with at least this
@@ -211,12 +212,17 @@ class Arm:
 
 
 # ------------------------------------------------------------------ time parametrisation
-def _trapezoid(v: float, a: float) -> np.ndarray:
-    """s(t) from 0 to 1 at cycle times, top speed v (1/s), acceleration a (1/s^2)."""
+def _trapezoid_times(v: float, a: float):
+    """(top speed reached, its ramp time, total time) of s(t) from 0 to 1. A speed of 0 never arrives."""
     if v * v / a > 1.0:
         v = math.sqrt(a)
     ta = v / a
-    T = 1.0 / v + ta
+    return v, ta, 1.0 / v + ta if v > 0 else math.inf
+
+
+def _trapezoid(v: float, a: float) -> np.ndarray:
+    """s(t) from 0 to 1 at cycle times, top speed v (1/s), acceleration a (1/s^2)."""
+    v, ta, T = _trapezoid_times(v, a)
     t = np.arange(0, math.ceil(T / DT) + 1) * DT
     s = np.where(t < ta, 0.5 * a * t * t, np.where(t < T - ta, v * (t - ta / 2), 1.0 - 0.5 * a * np.clip(T - t, 0, None) ** 2))
     s[-1] = 1.0
@@ -239,6 +245,10 @@ def time_param(paths: list, speed: float = 1.0, caps: list = ()) -> list:
         return [Q[-1:].copy() for Q in paths]
     out = None
     for _ in range(6):
+        lasts = _trapezoid_times(v_s, a_s)[2] + SMOOTH_S          # known before a row is built
+        if lasts > MOVE_S_MAX:
+            raise SimError(422, "out_of_range", f'"speed" is too low: the move would last {lasts:.6g} s, '
+                           f"and the limit is {MOVE_S_MAX:g} s")
         s = _trapezoid(v_s, a_s)
         out = [np.stack([np.interp(s, np.linspace(0, 1, len(Q)), Q[:, j]) for j in range(6)], axis=1) for Q in paths]
         worst = 1.0                                                # path curvature adds acceleration: slow down for it

@@ -68,7 +68,7 @@ with `python3 docs/make_api_md.py`.
 | 409 | `not_held` | `move_part` on a part no gripper is squeezing |
 | 409 | `fault` | returned by `wait` when an arm faulted; `faults` has the details |
 | 422 | `unreachable`, `joint_limit`, `singularity` | the arm cannot do it |
-| 422 | `out_of_range` | a speed, width, force, mass, stiffness or timeout outside its range; `message` names the field and the range |
+| 422 | `out_of_range` | a speed, width, force, mass, stiffness or timeout outside its range; `message` names the field and the range. Also a line so slow that the move would last more than 600 s: `message` names `speed`, how long it would last and the limit |
 
 **Faults** -- raised by the arm's own protection from what it MEASURES; the arm stops where it is and ignores moves until `reset_fault`.
 
@@ -113,7 +113,7 @@ ex("POST", "/api/arm/a/move_joint", {"joints_deg": [30, 10, -10, 0, -80, 0], "sp
 ex("POST", "/api/arm/a/move_pose", {"pos": [-0.3, 0.2, 1.0], "tool_down": 0, "speed": 0.5, "wait": True},
    note="Joint-interpolated move that ends with the tcp at a pose (the tool does **not** travel in a straight line). `speed` is the fraction of the arm's joint speeds and accelerations, above 0 and at most 1 (default 1; below 0.01 runs at 0.01). Uses the solution nearest the arm's joints, or the one named by `config` (e.g. `\"NUT\"`).")
 ex("POST", "/api/arm/a/move_line", {"pos": [-0.3, 0.2, 0.8], "speed": 0.25, "wait": True},
-   note="Straight-line move of the tcp. `speed` in m/s, above 0 and at most 2.0 (default 0.5). The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.")
+   note="Straight-line move of the tcp. `speed` in m/s, above 0 and at most 2.0 (default 0.5). A move that would last more than 600 s is refused with 422 `out_of_range`. The arm stays in its configuration; a line through a singularity is refused with 422 `singularity`.")
 ex("POST", "/api/arm/a/move_pose", {"pos": [3.0, 0, 1.0], "tool_down": 0}, note="A refused move, for example out of reach:")
 call("POST", "/api/arm/a/move_pose", {"pos": [0, 0, 1.2], "tool_down": 0, "speed": 0.2})
 ex("POST", "/api/arm/b/move_pose", {"pos": [0.0, 0.0, 1.2], "tool_down": 0}, note="...or into the other arm's path (arm A is on its way to the same point):")
@@ -138,7 +138,7 @@ call("POST", "/api/reset", {})
 out.append("\n## Both arms together\n")
 ex("POST", "/api/together/move", {"a": {"type": "pose", "pos": [-0.45, 0.55, 0.95], "tool_down": 0},
                                   "b": {"type": "pose", "pos": [0.45, 0.55, 0.95], "tool_down": 0}, "speed": 0.5, "wait": True},
-   note="Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s, above 0 and at most 2.0) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. The top-level `speed` is above 0 and at most 1 (default 1). Both arms must be at rest. One arm alone is allowed.")
+   note="Each arm makes its own move -- `type` is `joint` (default; give joints), `pose` or `line` (give a pose; `line` takes its own `speed` in m/s, above 0 and at most 2.0, and the move may not last more than 600 s) -- planned as one: both start and arrive on the same cycle, the slower arm sets the pace. The top-level `speed` is above 0 and at most 1 (default 1). Both arms must be at rest. One arm alone is allowed.")
 call("POST", "/api/together/move", {"a": {"type": "line", "pos": [-0.45, 0.55, 0.74]}, "b": {"type": "line", "pos": [0.45, 0.55, 0.74]}, "wait": True})
 call("POST", "/api/arm/a/gripper", {"action": "close"})
 call("POST", "/api/arm/b/gripper", {"action": "close"})
@@ -146,7 +146,7 @@ call("POST", "/api/wait", {})
 for p in "ab":
     call("POST", f"/api/arm/{p}/payload", {"mass": 10.35})
 ex("POST", "/api/together/move_part", {"part": "beam", "pos": [0.0, 0.55, 1.1], "speed": 0.2, "wait": True},
-   note="Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s, above 0 and at most 2.0 (default 0.25). Here both arms have closed on the 20.7 kg billet, both still stiff:")
+   note="Move a held part in a straight line to a world pose (orientation: any of the usual forms, or `yaw_deg` for a turn about the vertical; left out, it keeps its orientation). Each gripper's path is the part's path seen from where that gripper holds it. `speed` is the part centre's, m/s, above 0 and at most 2.0 (default 0.25). A move that would last more than 600 s is refused with 422 `out_of_range`. Here both arms have closed on the 20.7 kg billet, both still stiff:")
 ex("GET", "/api/state", note="Both hold it. The wrist sensors show how the weight is shared and how hard the arms push on each other through the part (the horizontal force):",
    keep=lambda r: {"parts": {"beam": {k: v for k, v in r["parts"]["beam"].items() if k != "pose"}},
                    "arms": {p: {k: a[k] for k in ("load_kg", "wrist", "motor_load", "disturbance_torque", "soft_float")} for p, a in r["arms"].items()}})
